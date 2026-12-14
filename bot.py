@@ -6,8 +6,8 @@ Gift Tracker Bot — поиск подарков на перепродаже (Te
     pip install -U "aiogram>=3.7" telethon
 
 Запуск:
-    python gift_tracker_bot.py
-(при первом запуске Telethon спросит номер телефона и код — это сессия сканера)
+    python bot.py
+(на Render вход в аккаунт сканера делается командой /login в боте)
 
 Секреты лучше задавать переменными окружения BOT_TOKEN, API_ID, API_HASH
 или вписать в константы ниже. Никому их не показывай.
@@ -70,7 +70,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN") or "9141794253:AAGWHu_al8zzzYdkpJOJNhUANeKNen
 API_ID = int(os.getenv("API_ID") or 37507378)          # https://my.telegram.org
 API_HASH = os.getenv("API_HASH") or "b8107b593202ee1dae7ab82a518a4a1c"
 
-# Список админов по ID через запятую. Первый — главный.
+# Список админов по ID через запятую. Первый — главный (только он может /login).
 ADMIN_IDS = [int(x) for x in re.split(r"[,\s]+", os.getenv("ADMIN_IDS") or "9159992390,8692269091,8780040185") if x]
 ADMIN_ID = ADMIN_IDS[0]
 OWNER_USERNAME = "Wolycaiq"
@@ -120,10 +120,113 @@ RANGES = {
 SCAN_INTERVAL = 60      # секунд между автопроходами
 MAX_PAGES = 10          # максимум страниц (по 50 лотов) на один подарок
 CACHE_TTL = 120         # сколько секунд результат поиска считается свежим
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.getenv("DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+os.makedirs(BASE_DIR, exist_ok=True)
 DB_FILE = os.path.join(BASE_DIR, "data.json")
+TG_SESSION = os.getenv("TG_SESSION") or ""
 SESSION_FILE = os.path.join(BASE_DIR, "scanner")
 # ===============================================
+
+
+# ---------------- Neon (Postgres): хранение файлов данных ----------------
+# Если задана переменная DATABASE_URL, data.json и sellers.sqlite3 при старте
+# восстанавливаются из Neon и периодически сохраняются туда. Остальная логика не меняется.
+DATABASE_URL = os.getenv("DATABASE_URL") or ""
+_SYNC_FILES = ("data.json", "sellers.sqlite3", "session.string")
+_sync_hash: dict = {}
+
+
+def _neon_conn():
+    import psycopg2
+    conn = psycopg2.connect(DATABASE_URL, connect_timeout=15)
+    with conn, conn.cursor() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS bot_files ("
+                  "name text PRIMARY KEY, content bytea NOT NULL, "
+                  "updated timestamptz DEFAULT now())")
+    return conn
+
+
+def neon_restore():
+    if not DATABASE_URL:
+        return
+    import hashlib
+    try:
+        conn = _neon_conn()
+        try:
+            with conn, conn.cursor() as c:
+                for name in _SYNC_FILES:
+                    c.execute("SELECT content FROM bot_files WHERE name=%s", (name,))
+                    row = c.fetchone()
+                    if row:
+                        data = bytes(row[0])
+                        with open(os.path.join(BASE_DIR, name), "wb") as f:
+                            f.write(data)
+                        _sync_hash[name] = hashlib.md5(data).hexdigest()
+                        print(f"☁️ Восстановлено из Neon: {name} ({len(data) // 1024} КБ)")
+        finally:
+            conn.close()
+    except Exception as e:
+        # без успешного восстановления не стартуем, чтобы не затереть данные в Neon пустыми файлами
+        raise SystemExit(f"Не удалось подключиться к Neon: {e}")
+
+
+def _read_snapshot(name):
+    path = os.path.join(BASE_DIR, name)
+    if not os.path.exists(path):
+        return None
+    if name.endswith(".sqlite3"):
+        tmp = path + ".snap"
+        src = sqlite3.connect(path)
+        dst = sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        with open(tmp, "rb") as f:
+            data = f.read()
+        os.remove(tmp)
+        return data
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def neon_push(names):
+    if not DATABASE_URL:
+        return
+    import hashlib
+    import psycopg2
+    conn = _neon_conn()
+    try:
+        with conn, conn.cursor() as c:
+            for name in names:
+                data = _read_snapshot(name)
+                if data is None:
+                    continue
+                h = hashlib.md5(data).hexdigest()
+                if _sync_hash.get(name) == h:
+                    continue
+                c.execute(
+                    "INSERT INTO bot_files (name, content, updated) VALUES (%s, %s, now()) "
+                    "ON CONFLICT (name) DO UPDATE SET content = EXCLUDED.content, updated = now()",
+                    (name, psycopg2.Binary(data)))
+                _sync_hash[name] = h
+    finally:
+        conn.close()
+
+
+async def neon_sync_loop():
+    if not DATABASE_URL:
+        return
+    n = 0
+    while True:
+        await asyncio.sleep(30)
+        n += 1
+        names = ["data.json"] + (["sellers.sqlite3"] if n % 4 == 0 else [])
+        try:
+            await asyncio.to_thread(neon_push, names)
+        except Exception as e:
+            print("⚠️ Neon sync:", e)
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(
@@ -133,7 +236,23 @@ bot = Bot(
     ),
 )
 dp = Dispatcher()
-tg = TelegramClient(SESSION_FILE, API_ID, API_HASH)
+from telethon.sessions import StringSession
+
+# Подтягиваем файлы из Neon ДО создания клиента, чтобы взять сохранённый вход (session.string)
+neon_restore()
+SESSION_STR_FILE = os.path.join(BASE_DIR, "session.string")
+
+
+def _saved_session() -> str:
+    if os.path.exists(SESSION_STR_FILE):
+        with open(SESSION_STR_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    return ""
+
+
+_SESSION_STR = _saved_session() or TG_SESSION
+_USE_STRING_SESSION = bool(_SESSION_STR or DATABASE_URL or os.getenv("PORT"))
+tg = TelegramClient(StringSession(_SESSION_STR) if _USE_STRING_SESSION else SESSION_FILE, API_ID, API_HASH)
 
 # ---------------- база (json) ----------------
 db: dict = {"users": {}, "promos": {}, "requests": {}}
@@ -391,12 +510,10 @@ def kb_main(uid: int) -> Kb:
 
 def kb_admin() -> Kb:
     return Kb(inline_keyboard=[
-        [Btn(text="➕ Принять человека", callback_data="adm:give")],
         [Btn(text="🎟 Создать промокод", callback_data="adm:new")],
         [Btn(text="📋 Промокоды", callback_data="adm:promos")],
         [Btn(text="📨 Заявки", callback_data="adm:reqs")],
         [Btn(text="👥 Пользователи", callback_data="adm:users")],
-        [Btn(text="🎁 База подарков", callback_data="gdb:l:1")],
         [Btn(text="🕵️ Парсер продавцов", callback_data="adm:sell")],
         [Btn(text="🖥 Просмотр парсера", callback_data="pm:open"),
          Btn(text="⚙️ Конфиг парсера", callback_data="pc")],
@@ -405,13 +522,11 @@ def kb_admin() -> Kb:
 
 
 def kb_request(uid: int) -> Kb:
-    return Kb(inline_keyboard=[
-        [Btn(text="✅ На день", callback_data=f"rq:d1:{uid}"),
-         Btn(text="✅ 7 дней", callback_data=f"rq:d7:{uid}")],
-        [Btn(text="✅ Месяц", callback_data=f"rq:30:{uid}"),
-         Btn(text="✅ Навсегда", callback_data=f"rq:ok:{uid}")],
-        [Btn(text="❌ Отклонить", callback_data=f"rq:no:{uid}")],
-    ])
+    return Kb(inline_keyboard=[[
+        Btn(text="✅ Навсегда", callback_data=f"rq:ok:{uid}"),
+        Btn(text="✅ 30 дней", callback_data=f"rq:30:{uid}"),
+        Btn(text="❌", callback_data=f"rq:no:{uid}"),
+    ]])
 
 
 MAIN_TEXT = (
@@ -451,11 +566,105 @@ class UserSt(StatesGroup):
 
 class AdminSt(StatesGroup):
     new_promo = State()
-    gname = State()
-    give_user = State()
 
 
 # ---------------- команды ----------------
+# ---------------- вход в аккаунт сканера прямо в боте ----------------
+_login = {"step": None, "phone": None, "hash": None}
+SCANNER_TASKS: list = []
+
+
+def start_scanner():
+    if SCANNER_TASKS:
+        return
+    SCANNER_TASKS.extend([
+        asyncio.create_task(pipeline_loop()),
+        asyncio.create_task(initial_backfill()),
+        asyncio.create_task(crawl_loop()),
+    ])
+    if not ONLY_PARSER:
+        SCANNER_TASKS.append(asyncio.create_task(scanner_loop()))
+
+
+@dp.message(Command("login"))
+async def cmd_login(m: Message):
+    if m.from_user.id != ADMIN_ID:
+        return
+    if await tg.is_user_authorized():
+        await m.answer("✅ Сканер уже авторизован.")
+        return
+    _login.update(step="phone", phone=None, hash=None)
+    await m.answer("📱 Отправь номер аккаунта для сканера в формате +79001234567\n"
+                   "Отмена: /cancel")
+
+
+@dp.message(Command("cancel"))
+async def cmd_cancel_login(m: Message):
+    if m.from_user.id == ADMIN_ID and _login["step"]:
+        _login.update(step=None, phone=None, hash=None)
+        await m.answer("Вход отменён.")
+
+
+def _is_login_input(m: Message) -> bool:
+    return bool(m.from_user and m.from_user.id == ADMIN_ID and _login["step"]
+                and m.text and not m.text.startswith("/"))
+
+
+async def _login_done(m: Message):
+    _login.update(step=None, phone=None, hash=None)
+    if isinstance(tg.session, StringSession):
+        with open(SESSION_STR_FILE, "w", encoding="utf-8") as f:
+            f.write(tg.session.save())
+        if DATABASE_URL:
+            try:
+                await asyncio.to_thread(neon_push, ["session.string"])
+            except Exception as e:
+                await m.answer("⚠️ Вход выполнен, но не сохранился в Neon: "
+                               + html.escape(str(e)))
+        else:
+            await m.answer("⚠️ DATABASE_URL не задан: после перезапуска войти придётся заново.")
+    start_scanner()
+    await m.answer("✅ Вход выполнен, сканер запущен.")
+
+
+@dp.message(_is_login_input)
+async def login_input(m: Message):
+    text = m.text.strip()
+    step = _login["step"]
+    try:
+        if step == "phone":
+            phone = re.sub(r"[^\d+]", "", text)
+            sent = await tg.send_code_request(phone)
+            _login.update(phone=phone, hash=sent.phone_code_hash, step="code")
+            await m.answer("📨 Код отправлен в Telegram на этот аккаунт.\n"
+                           "Отправь его <b>через дефисы</b>, например <code>1-2-3-4-5</code> "
+                           "(если отправить просто цифры, Telegram может заблокировать код).")
+        elif step == "code":
+            code = re.sub(r"\D", "", text)
+            try:
+                await m.delete()
+            except Exception:
+                pass
+            try:
+                await tg.sign_in(_login["phone"], code, phone_code_hash=_login["hash"])
+            except SessionPasswordNeededError:
+                _login["step"] = "password"
+                await m.answer("🔑 Нужен пароль двухфакторной защиты. Отправь его.")
+                return
+            await _login_done(m)
+        elif step == "password":
+            try:
+                await m.delete()
+            except Exception:
+                pass
+            await tg.sign_in(password=text)
+            await _login_done(m)
+    except Exception as e:
+        _login.update(step=None, phone=None, hash=None)
+        await m.answer("❌ Ошибка: " + html.escape(str(e)) +
+                       "\nПопробуй снова: /login (код вводи через дефисы).")
+
+
 @dp.message(CommandStart())
 async def cmd_start(m: Message, state: FSMContext):
     await state.clear()
@@ -912,7 +1121,7 @@ async def cb_request(c: CallbackQuery):
         except Exception:
             pass
     else:
-        grant(uid, DAYS_BY_ACTION.get(action, 30))
+        grant(uid, 0 if action == "ok" else 30)
         await c.message.edit_text(
             c.message.html_text + f"\n\n✅ Принят ({fmt_expiry(uid)})"
         )
@@ -936,7 +1145,7 @@ async def cb_adm_users(c: CallbackQuery):
             lines.append(f"<code>{uid_s}</code> {uname} — {fmt_expiry(int(uid_s))}")
     text = "👥 <b>Пользователи с доступом</b>\n" + (
         "\n".join(lines[:50]) if lines else "пока никого"
-    ) + "\n\n/grant ID ДНИ — выдать (0 = навсегда)\n/revoke ID — забрать\nИли кнопка «➕ Принять человека» в админ-панели."
+    ) + "\n\n/grant ID ДНИ — выдать (0 = навсегда)\n/revoke ID — забрать"
     await show(c, text, Kb(inline_keyboard=[[Btn(text="⬅️ Назад", callback_data="adm")]]))
     await c.answer()
 
@@ -2156,80 +2365,54 @@ async def _search_parser(target: Message, uid: int):
         kb_rows.append([sbtn("🎛 Фильтры по людям", "flt", style="primary")])
         kb_rows.append([MENU_BTN])
         return await status.edit_text(txt, reply_markup=Kb(inline_keyboard=kb_rows))
-    rows = await asyncio.to_thread(search_rows)
-    links = seller_links(rows)
-    lines, first_slug = [], None
+    await status.edit_text(
+        f"🔎 Новых продавцов: <b>{len(shown)}</b>" + (" · с фильтрами 🎛" if active else ""),
+        reply_markup=kb_stop())
+    stopped = False
+    sent = 0
     for ids, user, addr, nft, src in shown:
         if uid in stop_search:
+            stopped = True
             break
         if not user and addr:
             names = await wallet_usernames(addr)
             user = names[0] if names else ""
-            if user and user.lower() in seen_set:   # этот человек уже был
+            if user.lower() in seen_set:   # этот человек уже был
                 seen_list.extend(ids)
                 continue
-        gifts = await person_gifts(rows, links, ids, nft, f, budget)
-        first_slug = first_slug or next(filter(None, map(slug_from_nft, gifts)), None)
-        lines.append(person_line(len(lines) + 1, user, addr, gifts))
+        text = "🕵️ <b>Лот</b>\n"
+        if nft:
+            text += f"NFT: {html.escape(nft)}\n"
+        text += f"Продавец: @{user}\n" if user else "Продавец: юзернейм не найден\n"
+        if addr:
+            text += f"Кошелёк: <code>{html.escape(addr)}</code>"
+        slug = slug_from_nft(nft)
+        btns = []
+        if user:
+            btns.append([sbtn("✉️ Написать продавцу", url=f"https://t.me/{user}", style="success")])
+        if slug:
+            btns.append([sbtn("🎁 Открыть NFT", url=f"https://t.me/nft/{slug}", style="primary")])
+        if addr:
+            btns.append([sbtn("👛 Кошелёк", url=f"https://tonviewer.com/{addr}")])
+        track(uid, await send_lot(target.chat.id, text,
+                                  with_menu(Kb(inline_keyboard=btns) if btns else None), slug))
         ids = ids | ({user.lower()} if user else set())
         seen_list.extend(ids)
         seen_set |= ids
-    stopped = uid in stop_search
+        sent += 1
+        await asyncio.sleep(0.1)
     stop_search.discard(uid)
     if len(seen_list) > 20000:
         del seen_list[:len(seen_list) - 20000]
     save_db()
     await delete_quietly(target.chat.id, [status.message_id])
-    title = f"🔎 <b>Новых продавцов: {len(lines)}</b>" + (" · с фильтрами 🎛" if active else "")
-    if stopped:
-        title += "\n⏹ Поиск остановлен."
-    markup = Kb(inline_keyboard=[
-        [sbtn("🔄 Обновить лоты", "search", style="success")],
-        [sbtn("🎛 Фильтры по людям", "flt", style="primary")],
-        [MENU_BTN],
-    ])
-    preview = {}
-    if first_slug:   # в одном сообщении Telegram показывает одну картинку
-        preview = dict(link_preview_options=LinkPreviewOptions(
-            url=f"https://t.me/nft/{first_slug}", prefer_large_media=True,
-            show_above_text=True), disable_web_page_preview=None)
     track(uid, await target.answer(
-        title + "\n\n" + "\n".join(lines), reply_markup=markup, **preview))
-
-
-GIFTS_PER_PERSON = 4     # больше не влезает в одно сообщение на 15 человек
-
-
-async def person_gifts(rows, links: dict, ids: set, main_nft: str, f: dict, budget) -> list:
-    """Подарки одного продавца из таблицы парсера (с учётом фильтров по метке и фону)."""
-    only_gift = dict(FILTER_DEFAULTS, marks=f["marks"], black_only=f.get("black_only", False))
-    found = {slug_from_nft(main_nft) or main_nft: main_nft} if main_nft else {}
-    for user, addr, nft, price, src in rows:
-        key = slug_from_nft(nft) or nft
-        if not nft or key in found or not seller_ids(user, addr, links) & ids:
-            continue
-        ok, _ = await seller_check(only_gift, user, addr, nft, budget)
-        if ok:
-            found[key] = nft
-    return list(found.values())
-
-
-def person_line(num: int, user: str, addr: str, gifts: list) -> str:
-    """«1. @username — Snoop Dogg #217621 🟩, ...»; название подарка — ссылка на NFT."""
-    if user:
-        who = f"@{user}"
-    elif addr:
-        who = f'<a href="https://tonviewer.com/{addr}">кошелёк {addr[:4]}…{addr[-4:]}</a>'
-    else:
-        who = "без юзернейма"
-    names = []
-    for nft in gifts[:GIFTS_PER_PERSON]:
-        slug = slug_from_nft(nft)
-        name = html.escape(nft)
-        names.append(f'<a href="https://t.me/nft/{slug}">{name}</a>' if slug else name)
-    if len(gifts) > GIFTS_PER_PERSON:
-        names.append(f"ещё {len(gifts) - GIFTS_PER_PERSON}")
-    return f"{num}. {who} — {', '.join(names) or 'подарок не указан'}"
+        "⏹ Поиск остановлен." if stopped else f"✅ Показано новых продавцов: <b>{sent}</b>",
+        reply_markup=Kb(inline_keyboard=[
+            [sbtn("🔄 Обновить лоты", "search", style="success")],
+            [sbtn("🎛 Фильтры по людям", "flt", style="primary")],
+            [MENU_BTN],
+        ])))
 
 
 # ---------------- фильтры по людям и общие конфиги ----------------
@@ -3031,510 +3214,69 @@ async def st_pc_value(m: Message, state: FSMContext):
     await m.answer(pcfg_text(), reply_markup=pcfg_kb())
 
 
-# ======================================================================
-# 🎁 БАЗА ПОДАРКОВ в админ-панели (копия интерфейса парсера)
-#   Админ-панель -> «🎁 База подарков»:
-#   • 12 страниц по 12 подарков с иконками (premium-эмодзи на кнопках)
-#   • 🔎 Поиск по названию, 🌐 ВСЯ БАЗА
-#   • список «[T] @username - Подарок #номер», по 7 на страницу
-#   • «🙈 Скрыто ранее просмотренных» — уже показанные ники прячутся
-# Иконки на кнопках работают, если у ВЛАДЕЛЬЦА бота есть Telegram Premium.
-# /gemoji_auto — перезагрузить иконки, /gemoji Название 😀 — задать вручную.
-# ======================================================================
-from aiogram.exceptions import TelegramBadRequest
-
-GDB_NAMES = [
-    "Artisan Brick", "Astral Shard", "B Day Candle", "Berry Box", "Big Year", "Bling Binky",
-    "Bonded Ring", "Bow Tie", "Bunny Muffin", "Candy Cane", "Chill Flame", "Clover Pin",
-    "Cookie Heart", "Crystal Ball", "Cupid Charm", "Desk Calendar", "Diamond Ring", "Durovs Cap",
-    "Durovs Glasses", "Easter Egg", "Electric Skull", "Eternal Candle", "Eternal Rose", "Evil Eye",
-    "Faith Amulet", "Fine Pen", "Flying Broom", "Fresh Socks", "Gem Signet", "Genie Lamp",
-    "Ginger Cookie", "Hanging Star", "Happy Brownie", "Heart Locket", "Heroic Helmet", "Hex Pot",
-    "Hoarse Horse", "Holiday Drink", "Homemade Cake", "Honey Pot", "Hypno Lollipop", "Ice Cream",
-    "Input Key", "Instant Ramen", "Ion Gem", "Ionic Dryer", "Jack In The Box", "Jelly Bunny",
-    "Jester Hat", "Jingle Bells", "Jolly Chimp", "Joyful Bundle", "Khabibs Papakha", "Kissed Frog",
-    "Liberty Figure", "Light Sword", "Lol Pop", "Loot Bag", "Love Candle", "Love Potion",
-    "Low Rider", "Lucky Locket", "Lunar Snake", "Lush Bouquet", "Mad Pumpkin", "Magic Potion",
-    "Mighty Arm", "Mini Oscar", "Mirage Lamp", "Money Pot", "Mood Pack", "Moon Pendant",
-    "Mousse Cake", "Mystery Box", "Myth Mask", "Nail Bracelet", "Neko Helmet", "Party Sparkler",
-    "Perfume Bottle", "Pet Snake", "Plush Pepe", "Pool Float", "Precious Peach", "Pretty Posy",
-    "Rare Bird", "Record Player", "Resistance Dog", "Restless Jar", "Rocket", "Sakura Flower",
-    "Santa Hat", "Scared Cat", "Sharp Tongue", "Signet Ring", "Skull Flower", "Sky Stilettos",
-    "Sleigh Bell", "Snake Box", "Snoop Cigar", "Snoop Dogg", "Snow Globe", "Snow Mittens",
-    "Snowflake", "Space Helmet", "Spiced Wine", "Spring Basket", "Spy Agaric", "Star Notepad",
-    "Stellar Rocket", "Strawberry Box", "Street Sign", "Surge Board", "Swag Bag", "Swiss Watch",
-    "Tama Gadget", "Teddy Bear", "Timeless Book", "Tiny Sword", "Top Hat", "Toxic Potion",
-    "Toy Bear", "Trapped Heart", "Trophy", "U F C Strike", "Umbrella", "Valentine Box",
-    "Vice Cream", "Victory Medal", "Vintage Cigar", "Voodoo Doll", "Westside Sign", "Whip Cupcake",
-    "Winter Wreath", "Witch Hat", "Wizard Hat", "Wooden Heart", "Wrestling Belt", "Xmas Stocking",
-    "Zodiac Sign",
-]
-GDB_PER_PAGE = 12
-GDB_RES_PER_PAGE = 7
-_icons = {"on": True}
-_gdb_cache: dict = {}     # message_id -> снимок результатов
-
-
-def gemoji_map() -> dict:
-    return db.setdefault("gift_emoji", {})
-
-
-async def refresh_gift_emoji(force: bool = False) -> int:
-    """Подбирает custom-emoji id иконок подарков через аккаунт-сканер."""
-    m, found = gemoji_map(), 0
-    miss = db.setdefault("gift_emoji_miss", [])
-    if force:
-        miss.clear()
-    try:   # 1) обычные подарки: название -> стикер
-        res = await tg(GetStarGiftsRequest(hash=0))
-        for g in getattr(res, "gifts", None) or []:
-            title = (getattr(g, "title", "") or "").strip().lower()
-            st = getattr(g, "sticker", None)
-            if title and st is not None and title not in m:
-                m[title] = st.id
-                found += 1
-    except Exception as e:
-        logging.warning("gift emoji (list): %s", e)
-    model_cls = getattr(tl, "StarGiftAttributeModel", None)
-    if GetUniqueStarGiftRequest and model_cls:   # 2) остальные — модель первого экземпляра
-        for name in GDB_NAMES:
-            key = name.lower()
-            if key in m or key in miss:
-                continue
-            slug = re.sub(r"[^A-Za-z0-9]", "", name) + "-1"
-            try:
-                r = await tg(GetUniqueStarGiftRequest(slug=slug))
-                attrs = getattr(r.gift, "attributes", None) or []
-                doc = next((a.document for a in attrs if isinstance(a, model_cls)), None)
-                if doc is not None:
-                    m[key] = doc.id
-                    found += 1
-                else:
-                    miss.append(key)
-            except FloodWaitError as e:
-                await asyncio.sleep(min(e.seconds, 30))
-            except Exception:
-                miss.append(key)
-            await asyncio.sleep(0.4)
-    save_db()
-    return found
-
-
-async def gift_emoji_loop():
-    await asyncio.sleep(5)
-    while True:
-        try:
-            n = await refresh_gift_emoji()
-            logging.info("gift emoji: +%s, всего %s", n, len(gemoji_map()))
-        except Exception:
-            logging.exception("gift emoji loop")
-        await asyncio.sleep(24 * 3600)
-
-
-def gbtn(text: str, cb: str, icon=None, style: str | None = None, icons: bool = True):
-    kw = {"text": text, "callback_data": cb}
-    if icon and icons and _icons["on"]:
-        kw["icon_custom_emoji_id"] = str(icon)
-    if style:
-        kw["style"] = style
-    try:
-        return Btn(**kw)
-    except Exception:
-        return Btn(text=text, callback_data=cb)
-
-
-def gdb_pages() -> int:
-    return (len(GDB_NAMES) + GDB_PER_PAGE - 1) // GDB_PER_PAGE
-
-
-def gdb_list_kb(page: int, icons: bool = True, names: list | None = None) -> Kb:
-    em = gemoji_map()
-    rows = [
-        [gbtn("🔎 Поиск по названию", "gdb:s", icons=False)],
-        [gbtn("🌐 ВСЯ БАЗА", "gdb:a", icons=False)],
-    ]
-    if names is None:
-        total = gdb_pages()
-        page = min(max(page, 1), total)
-        chunk = [(i, GDB_NAMES[i]) for i in range((page - 1) * GDB_PER_PAGE,
-                                                  min(page * GDB_PER_PAGE, len(GDB_NAMES)))]
-    else:
-        chunk = [(GDB_NAMES.index(n), n) for n in names[:GDB_PER_PAGE]]
-    for k in range(0, len(chunk), 2):
-        rows.append([gbtn(n, f"gdb:o:{i}", em.get(n.lower()), icons=icons) for i, n in chunk[k:k + 2]])
-    if names is None:
-        prev_p = page - 1 if page > 1 else total
-        next_p = page + 1 if page < total else 1
-        rows.append([
-            gbtn("◀️", f"gdb:l:{prev_p}", icons=False),
-            gbtn(f"{page} / {total}", "gdb:noop", icons=False),
-            gbtn("▶️", f"gdb:l:{next_p}", icons=False),
-        ])
-    rows.append([gbtn("⬅️ Админ-панель", "adm", icons=False)])
-    return Kb(inline_keyboard=rows)
-
-
-def gdb_fetch(name: str | None) -> list:
-    """Строки sellers по подарку (name=None — вся база). -> [(username, 'Name #123')]"""
-    srcs = [f"bot:@{x}" for x in all_sources()]
-    sql, args = "SELECT username,nft FROM sellers WHERE username!=''", []
-    if srcs:
-        sql += f" AND LOWER(source_url) IN ({','.join('?' * len(srcs))})"
-        args += srcs
-    if name:
-        sql += " AND LOWER(nft) LIKE ?"
-        args.append(name.lower() + " #%")
-    sql += " ORDER BY id DESC"
-    with _conn() as c:
-        raw = c.execute(sql, args).fetchall()
-    out, dup = [], set()
-    for user, nft in raw:
-        mm = re.match(r"\s*(.*?#\d+)", nft or "")
-        label = mm.group(1).strip() if mm else (nft or "").strip()
-        key = (user.lower(), label.lower())
-        if key in dup:
-            continue
-        dup.add(key)
-        out.append((user, label))
-    return out
-
-
-def gdb_snapshot(k: str, name: str | None) -> dict:
-    seen = set(db.get("gdb_seen", []))
-    rows = gdb_fetch(name)
-    fresh = [r for r in rows if r[0].lower() not in seen]
-    return {"k": k, "name": name, "rows": fresh, "hidden": len(rows) - len(fresh)}
-
-
-def gdb_text(snap: dict, page: int) -> tuple[str, int]:
-    rows = snap["rows"]
-    total = max(1, (len(rows) + GDB_RES_PER_PAGE - 1) // GDB_RES_PER_PAGE)
-    page = min(max(page, 1), total)
-    start = (page - 1) * GDB_RES_PER_PAGE
-    lines = []
-    for n, (user, label) in enumerate(rows[start:start + GDB_RES_PER_PAGE], start + 1):
-        slug = slug_from_nft(label)
-        t = f'<a href="https://t.me/nft/{slug}">[T]</a>' if slug else "[T]"
-        lines.append(
-            f'{n}. {t} <a href="https://t.me/{html.escape(user)}">@{html.escape(user)}</a>'
-            f" - {html.escape(label)}"
-        )
-    text = f"✅ <b>Результаты ({len(rows)})</b>\n<i>Страница {page} из {total}</i>\n\n"
-    text += "\n".join(lines) if lines else "Ничего не найдено."
-    text += f"\n\n🙈 Скрыто ранее просмотренных: {snap['hidden']}"
-    # показанные ники больше не покажутся в новых поисках
-    seen = db.setdefault("gdb_seen", [])
-    have = set(seen)
-    for user, _ in rows[start:start + GDB_RES_PER_PAGE]:
-        if user.lower() not in have:
-            seen.append(user.lower())
-    save_db()
-    return text, page
-
-
-def gdb_res_kb(snap: dict, page: int) -> Kb:
-    total = max(1, (len(snap["rows"]) + GDB_RES_PER_PAGE - 1) // GDB_RES_PER_PAGE)
-    k = snap["k"]
-    prev_p = page - 1 if page > 1 else total
-    next_p = page + 1 if page < total else 1
-    return Kb(inline_keyboard=[
-        [gbtn("◀️", f"gdb:r:{k}:{prev_p}", icons=False),
-         gbtn(f"{page}/{total}", "gdb:noop", icons=False),
-         gbtn("▶️", f"gdb:r:{k}:{next_p}", icons=False)],
-        [gbtn("🙈 Сбросить просмотренные", f"gdb:rs:{k}", icons=False)],
-        [gbtn("🏠 В меню", "menu:new", style="success", icons=False)],
-    ])
-
-
-async def gdb_send(c: CallbackQuery, text: str, build, new: bool = False):
-    """Отправка/правка с иконками; если Telegram их не принял — повтор без иконок."""
-    variants = (True, False) if _icons["on"] else (False,)
-    for icons in variants:
-        kb = build(icons)
-        try:
-            if new:
-                return await c.message.answer(text, reply_markup=kb)
-            return await c.message.edit_text(text, reply_markup=kb)
-        except TelegramBadRequest as e:
-            s = str(e).lower()
-            if "not modified" in s:
-                return None
-            if icons and any(w in s for w in ("emoji", "icon", "button")):
-                _icons["on"] = False
-                logging.warning("иконки кнопок отклонены: %s", e)
-                try:
-                    await bot.send_message(
-                        ADMIN_ID,
-                        "⚠️ Telegram не принял иконки на кнопках "
-                        f"(<code>{html.escape(str(e))[:200]}</code>).\n"
-                        "Нужен Premium у владельца бота. Работаю без иконок; "
-                        "/gemoji_auto — попробовать снова.")
-                except Exception:
-                    pass
-                continue
-            if not new:
-                return await c.message.answer(text, reply_markup=build(False))
-            raise
-
-
-async def gdb_open(c: CallbackQuery, k: str, name: str | None):
-    snap = gdb_snapshot(k, name)
-    text, page = gdb_text(snap, 1)
-    msg = await c.message.answer(text, reply_markup=gdb_res_kb(snap, page))
-    _gdb_cache[msg.message_id] = snap
-    for old in list(_gdb_cache)[:-40]:
-        _gdb_cache.pop(old, None)
-
-
-def gdb_name_of(k: str) -> str | None:
-    if k == "a":
-        return None
-    if k.isdigit() and int(k) < len(GDB_NAMES):
-        return GDB_NAMES[int(k)]
-    return ""
-
-
-LIST_TEXT = "Шаг 1: Выберите базу данных."
-
-
-@dp.callback_query(F.data.startswith("gdb:"))
-async def cb_gdb(c: CallbackQuery, state: FSMContext):
-    if not admin_only(c):
-        return await c.answer("Нет доступа", show_alert=True)
-    p = c.data.split(":")
-    act = p[1]
-    if act == "noop":
-        return await c.answer()
-    await c.answer()
-    if act == "l":
-        page = int(p[2])
-        return await gdb_send(c, LIST_TEXT, lambda ic: gdb_list_kb(page, ic))
-    if act == "a":
-        return await gdb_open(c, "a", None)
-    if act == "o":
-        name = gdb_name_of(p[2])
-        return await gdb_open(c, p[2], name)
-    if act == "s":
-        await state.set_state(AdminSt.gname)
-        return await c.message.answer("🔎 Введи название подарка (можно часть, например <code>bunny</code>):")
-    if act == "r":
-        k, page = p[2], int(p[3])
-        snap = _gdb_cache.get(c.message.message_id)
-        if not snap:
-            name = gdb_name_of(k)
-            if name == "":
-                return await c.message.answer("Список устарел — повтори поиск через 🔎.")
-            snap = gdb_snapshot(k, name)
-            _gdb_cache[c.message.message_id] = snap
-        text, page = gdb_text(snap, page)
-        try:
-            await c.message.edit_text(text, reply_markup=gdb_res_kb(snap, page))
-        except TelegramBadRequest:
-            pass
-        return
-    if act == "rs":
-        db["gdb_seen"] = []
-        save_db()
-        k = p[2]
-        name = gdb_name_of(k)
-        if name == "":
-            name = (_gdb_cache.get(c.message.message_id) or {}).get("name")
-        snap = gdb_snapshot(k, name)
-        _gdb_cache[c.message.message_id] = snap
-        text, page = gdb_text(snap, 1)
-        try:
-            await c.message.edit_text(text, reply_markup=gdb_res_kb(snap, page))
-        except TelegramBadRequest:
-            pass
-
-
-@dp.message(AdminSt.gname)
-async def st_gdb_search(m: Message, state: FSMContext):
-    if m.from_user.id not in ADMIN_IDS:
-        return
-    q = (m.text or "").strip().lower()
-    await state.clear()
-    if not q:
-        return await m.answer("Пустой запрос.")
-    hits = [n for n in GDB_NAMES if q in n.lower()]
-    if len(hits) == 1:
-        snap = gdb_snapshot(str(GDB_NAMES.index(hits[0])), hits[0])
-        text, page = gdb_text(snap, 1)
-        msg = await m.answer(text, reply_markup=gdb_res_kb(snap, page))
-        _gdb_cache[msg.message_id] = snap
-        return
-    if not hits:
-        return await m.answer(f"Подарок «{html.escape(q)}» не найден.",
-                              reply_markup=gdb_list_kb(1, False, names=[]))
-    kb = gdb_list_kb(1, _icons["on"], names=hits)
-    try:
-        await m.answer(f"Найдено: {len(hits)}", reply_markup=kb)
-    except TelegramBadRequest:
-        await m.answer(f"Найдено: {len(hits)}", reply_markup=gdb_list_kb(1, False, names=hits))
-
-
-@dp.message(Command("gemoji"))
-async def cmd_gemoji(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
-        return
-    text = m.text or ""
-    ents = [e for e in (m.entities or []) if e.type == "custom_emoji"]
-    arg = text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else ""
-    if not ents or not arg:
-        return await m.answer(
-            "Задать иконку вручную (нужен Premium):\n"
-            "<code>/gemoji Bunny Muffin</code> + premium-эмодзи в этом же сообщении.\n"
-            "/gemoji_auto — подобрать иконки автоматически.")
-    for e in ents:
-        arg = arg.replace(e.extract_from(text), "")
-    name = arg.strip()
-    real = next((n for n in GDB_NAMES if n.lower() == name.lower()), None)
-    if not real:
-        return await m.answer(f"Нет такого подарка в списке: «{html.escape(name)}».")
-    gemoji_map()[real.lower()] = ents[0].custom_emoji_id
-    save_db()
-    await m.answer(f"✅ Иконка для {html.escape(real)} сохранена.")
-
-
-@dp.message(Command("gemoji_auto"))
-async def cmd_gemoji_auto(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
-        return
-    _icons["on"] = True
-    st = await m.answer("⏳ Подбираю иконки подарков…")
-    n = await refresh_gift_emoji(force=True)
-    await st.edit_text(f"✅ Найдено новых иконок: {n}. Всего: {len(gemoji_map())} из {len(GDB_NAMES)}.")
-
-
-
-
-# ---------------- ➕ принять человека на срок ----------------
-DAYS_BY_ACTION = {"d1": 1, "d7": 7, "30": 30, "ok": 0}
-DUR_NAMES = {1: "на день", 7: "на 7 дней", 30: "на месяц", 0: "навсегда"}
-
-
-def kb_durations(uid: int) -> Kb:
-    return Kb(inline_keyboard=[
-        [Btn(text="📅 На день", callback_data=f"gv:{uid}:1"),
-         Btn(text="📅 7 дней", callback_data=f"gv:{uid}:7")],
-        [Btn(text="📅 Месяц", callback_data=f"gv:{uid}:30"),
-         Btn(text="♾ Навсегда", callback_data=f"gv:{uid}:0")],
-        [Btn(text="⬅️ Назад", callback_data="adm")],
-    ])
-
-
-@dp.callback_query(F.data == "adm:give")
-async def cb_adm_give(c: CallbackQuery, state: FSMContext):
-    if not admin_only(c):
-        return await c.answer("Нет доступа", show_alert=True)
-    await state.set_state(AdminSt.give_user)
-    await c.message.answer(
-        "➕ Кого принять? Отправь <b>ID</b> или <b>@username</b>.\n"
-        "Можно переслать любое сообщение этого человека.")
-    await c.answer()
-
-
-@dp.message(AdminSt.give_user)
-async def st_give_user(m: Message, state: FSMContext):
-    if m.from_user.id not in ADMIN_IDS:
-        return
-    uid, label = None, ""
-    fwd = getattr(m, "forward_origin", None)
-    if fwd is not None and getattr(fwd, "sender_user", None):
-        uid = fwd.sender_user.id
-        label = fwd.sender_user.full_name
-    else:
-        t = (m.text or "").strip()
-        if re.fullmatch(r"\d{5,15}", t):
-            uid = int(t)
-        else:
-            name = t.lstrip("@").lower()
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", name):
-                for k, u in db["users"].items():
-                    if (u.get("username") or "").lower() == name:
-                        uid = int(k)
-                        break
-                if uid is None:
-                    try:
-                        ent = await tg.get_entity(name)
-                        uid = ent.id
-                    except Exception:
-                        uid = None
-    if uid is None:
-        return await m.answer("Не нашёл такого человека. Пришли числовой ID, @username "
-                              "(он должен был запускать бота) или перешли его сообщение.")
-    await state.clear()
-    u = db["users"].get(str(uid), {})
-    who = label or (f"@{u['username']}" if u.get("username") else u.get("name") or "")
-    await m.answer(
-        f"👤 <code>{uid}</code> {html.escape(who)}\nСейчас: {fmt_expiry(uid)}\n\nНа какой срок принять?",
-        reply_markup=kb_durations(uid))
-
-
-@dp.callback_query(F.data.startswith("gv:"))
-async def cb_give(c: CallbackQuery):
-    if not admin_only(c):
-        return await c.answer("Нет доступа", show_alert=True)
-    _, uid_s, days_s = c.data.split(":")
-    uid, days = int(uid_s), int(days_s)
-    grant(uid, days)
-    await c.message.edit_text(
-        f"✅ <code>{uid}</code> принят {DUR_NAMES.get(days, '')}.\nДоступ: {fmt_expiry(uid)}",
-        reply_markup=Kb(inline_keyboard=[
-            [Btn(text="➕ Принять ещё", callback_data="adm:give")],
-            [Btn(text="⬅️ Админ-панель", callback_data="adm")],
-        ]))
-    try:
-        await bot.send_message(uid, f"✅ Тебе выдан доступ: {fmt_expiry(uid)}\nЖми /start")
-    except Exception:
-        await c.message.answer("⚠️ Доступ выдан, но человек ещё не запускал бота — уведомление не дошло.")
-    await c.answer()
-
-
 # ---------------- запуск ----------------
-async def ensure_login():
+async def start_health_server():
+    """Мини-HTTP для Render Web Service. На Background Worker (нет PORT) ничего не делает."""
+    port = os.getenv("PORT")
+    if not port:
+        return
+    from aiohttp import web
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(port)).start()
+
+
+async def ensure_login() -> bool:
     await tg.connect()
     if await tg.is_user_authorized():
         print("✅ Вход в Telegram выполнен (сессия найдена).")
-        return
-    print("🔐 Нужен вход в аккаунт для сканера (сессия: %s.session)" % SESSION_FILE)
-    try:
-        phone = (await asyncio.to_thread(
-            input, "Номер телефона в формате +79001234567: ")).strip()
+        return True
+    if sys.stdin is not None and sys.stdin.isatty():
+        print("🔐 Нужен вход в аккаунт для сканера")
+        phone = input("Номер телефона в формате +79001234567: ").strip()
         await tg.send_code_request(phone)
-        code = (await asyncio.to_thread(input, "Код из Telegram: ")).strip()
+        code = input("Код из Telegram: ").strip()
         try:
             await tg.sign_in(phone, code)
         except SessionPasswordNeededError:
-            pw = await asyncio.to_thread(getpass.getpass, "Пароль двухфакторной защиты: ")
-            await tg.sign_in(password=pw)
-    except EOFError:
-        raise SystemExit("Консоль не принимает ввод. Запусти скрипт в обычном терминале (cmd/Terminal).")
-    print("✅ Вход выполнен.")
+            await tg.sign_in(password=getpass.getpass("Пароль двухфакторной защиты: "))
+        print("✅ Вход выполнен.")
+        return True
+    print("⚠️ Сканер не авторизован. Отправь боту команду /login.")
+    return False
 
 
 async def main():
     print("▶ Запуск… Python", sys.version.split()[0])
-    if "ВСТАВЬ" in BOT_TOKEN or not API_ID or "ВСТАВЬ" in API_HASH:
-        raise SystemExit("Заполни BOT_TOKEN, API_ID, API_HASH.")
+    if not BOT_TOKEN or not API_ID or not API_HASH:
+        raise SystemExit("Задай BOT_TOKEN, API_ID, API_HASH.")
+    await start_health_server()
     load_db()
     init_sellers_db()
-    await ensure_login()
+    authorized = await ensure_login()
     me = await bot.get_me()
-    print(f"✅ Бот @{me.username} запущен. Сканер стартует, первый проход ~1 минута.")
-    tasks = [
-        asyncio.create_task(pipeline_loop()),
-        asyncio.create_task(initial_backfill()),
-        asyncio.create_task(crawl_loop()),
-        asyncio.create_task(gift_emoji_loop()),
-    ]
-    if not ONLY_PARSER:
-        tasks.append(asyncio.create_task(scanner_loop()))
+    print(f"✅ Бот @{me.username} запущен.")
+    tasks = [asyncio.create_task(neon_sync_loop())]
+    if authorized:
+        start_scanner()
+    else:
+        try:
+            await bot.send_message(
+                ADMIN_ID, "⚠️ Сканер не авторизован. Отправь /login, чтобы войти в аккаунт.")
+        except Exception as e:
+            print("Не удалось написать админу:", e)
     try:
         await dp.start_polling(bot)
     finally:
-        for t in tasks:
+        for t in tasks + SCANNER_TASKS:
             t.cancel()
+        try:
+            await asyncio.to_thread(neon_push, list(_SYNC_FILES))
+        except Exception as e:
+            print("⚠️ Neon final sync:", e)
+
 
 
 if __name__ == "__main__":
