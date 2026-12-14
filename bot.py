@@ -105,42 +105,12 @@ TG_SESSION = os.getenv("TG_SESSION") or ""
 SESSION_FILE = os.path.join(BASE_DIR, "scanner")
 # ===============================================
 
-logging.basicConfig(level=logging.INFO)
-bot = Bot(
-    BOT_TOKEN,
-    default=DefaultBotProperties(
-        parse_mode=ParseMode.HTML, link_preview_is_disabled=True
-    ),
-)
-dp = Dispatcher()
-from telethon.sessions import StringSession
-tg = TelegramClient(StringSession(TG_SESSION) if TG_SESSION else SESSION_FILE, API_ID, API_HASH)
-
-# ---------------- база (json) ----------------
-db: dict = {"users": {}, "promos": {}, "requests": {}}
-
-
-def load_db():
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, encoding="utf-8") as f:
-            db.update(json.load(f))
-    for k in ("users", "promos", "requests"):
-        db.setdefault(k, {})
-
-
-def save_db():
-    tmp = DB_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(db, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, DB_FILE)
-
-
 
 # ---------------- Neon (Postgres): хранение файлов данных ----------------
 # Если задана переменная DATABASE_URL, data.json и sellers.sqlite3 при старте
 # восстанавливаются из Neon и периодически сохраняются туда. Остальная логика не меняется.
 DATABASE_URL = os.getenv("DATABASE_URL") or ""
-_SYNC_FILES = ("data.json", "sellers.sqlite3")
+_SYNC_FILES = ("data.json", "sellers.sqlite3", "session.string")
 _sync_hash: dict = {}
 
 
@@ -235,6 +205,53 @@ async def neon_sync_loop():
             await asyncio.to_thread(neon_push, names)
         except Exception as e:
             print("⚠️ Neon sync:", e)
+
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(
+    BOT_TOKEN,
+    default=DefaultBotProperties(
+        parse_mode=ParseMode.HTML, link_preview_is_disabled=True
+    ),
+)
+dp = Dispatcher()
+from telethon.sessions import StringSession
+
+# Подтягиваем файлы из Neon ДО создания клиента, чтобы взять сохранённый вход (session.string)
+neon_restore()
+SESSION_STR_FILE = os.path.join(BASE_DIR, "session.string")
+
+
+def _saved_session() -> str:
+    if os.path.exists(SESSION_STR_FILE):
+        with open(SESSION_STR_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    return ""
+
+
+_SESSION_STR = _saved_session() or TG_SESSION
+_USE_STRING_SESSION = bool(_SESSION_STR or DATABASE_URL or os.getenv("PORT"))
+tg = TelegramClient(StringSession(_SESSION_STR) if _USE_STRING_SESSION else SESSION_FILE, API_ID, API_HASH)
+
+# ---------------- база (json) ----------------
+db: dict = {"users": {}, "promos": {}, "requests": {}}
+
+
+def load_db():
+    if os.path.exists(DB_FILE):
+        with open(DB_FILE, encoding="utf-8") as f:
+            db.update(json.load(f))
+    for k in ("users", "promos", "requests"):
+        db.setdefault(k, {})
+
+
+def save_db():
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(db, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, DB_FILE)
+
+
 
 
 def get_user(uid: int, tg_user=None) -> dict:
@@ -403,6 +420,102 @@ class AdminSt(StatesGroup):
 
 
 # ---------------- команды ----------------
+# ---------------- вход в аккаунт сканера прямо в боте ----------------
+_login = {"step": None, "phone": None, "hash": None}
+SCANNER_TASKS: list = []
+
+
+def start_scanner():
+    if SCANNER_TASKS:
+        return
+    SCANNER_TASKS.extend([
+        asyncio.create_task(pipeline_loop()),
+        asyncio.create_task(initial_backfill()),
+        asyncio.create_task(crawl_loop()),
+    ])
+    if not ONLY_PARSER:
+        SCANNER_TASKS.append(asyncio.create_task(scanner_loop()))
+
+
+@dp.message(Command("login"))
+async def cmd_login(m: Message):
+    if m.from_user.id != ADMIN_ID:
+        return
+    if await tg.is_user_authorized():
+        await m.answer("✅ Сканер уже авторизован.")
+        return
+    _login.update(step="phone", phone=None, hash=None)
+    await m.answer("📱 Отправь номер аккаунта для сканера в формате +79001234567\n"
+                   "Отмена: /cancel")
+
+
+@dp.message(Command("cancel"))
+async def cmd_cancel_login(m: Message):
+    if m.from_user.id == ADMIN_ID and _login["step"]:
+        _login.update(step=None, phone=None, hash=None)
+        await m.answer("Вход отменён.")
+
+
+def _is_login_input(m: Message) -> bool:
+    return bool(m.from_user and m.from_user.id == ADMIN_ID and _login["step"]
+                and m.text and not m.text.startswith("/"))
+
+
+async def _login_done(m: Message):
+    _login.update(step=None, phone=None, hash=None)
+    if isinstance(tg.session, StringSession):
+        with open(SESSION_STR_FILE, "w", encoding="utf-8") as f:
+            f.write(tg.session.save())
+        if DATABASE_URL:
+            try:
+                await asyncio.to_thread(neon_push, ["session.string"])
+            except Exception as e:
+                await m.answer("⚠️ Вход выполнен, но не сохранился в Neon: "
+                               + html.escape(str(e)))
+        else:
+            await m.answer("⚠️ DATABASE_URL не задан: после перезапуска войти придётся заново.")
+    start_scanner()
+    await m.answer("✅ Вход выполнен, сканер запущен.")
+
+
+@dp.message(_is_login_input)
+async def login_input(m: Message):
+    text = m.text.strip()
+    step = _login["step"]
+    try:
+        if step == "phone":
+            phone = re.sub(r"[^\d+]", "", text)
+            sent = await tg.send_code_request(phone)
+            _login.update(phone=phone, hash=sent.phone_code_hash, step="code")
+            await m.answer("📨 Код отправлен в Telegram на этот аккаунт.\n"
+                           "Отправь его <b>через дефисы</b>, например <code>1-2-3-4-5</code> "
+                           "(если отправить просто цифры, Telegram может заблокировать код).")
+        elif step == "code":
+            code = re.sub(r"\D", "", text)
+            try:
+                await m.delete()
+            except Exception:
+                pass
+            try:
+                await tg.sign_in(_login["phone"], code, phone_code_hash=_login["hash"])
+            except SessionPasswordNeededError:
+                _login["step"] = "password"
+                await m.answer("🔑 Нужен пароль двухфакторной защиты. Отправь его.")
+                return
+            await _login_done(m)
+        elif step == "password":
+            try:
+                await m.delete()
+            except Exception:
+                pass
+            await tg.sign_in(password=text)
+            await _login_done(m)
+    except Exception as e:
+        _login.update(step=None, phone=None, hash=None)
+        await m.answer("❌ Ошибка: " + html.escape(str(e)) +
+                       "\nПопробуй снова: /login (код вводи через дефисы).")
+
+
 @dp.message(CommandStart())
 async def cmd_start(m: Message, state: FSMContext):
     await state.clear()
@@ -2235,52 +2348,49 @@ async def start_health_server():
     await web.TCPSite(runner, "0.0.0.0", int(port)).start()
 
 
-async def ensure_login():
+async def ensure_login() -> bool:
     await tg.connect()
     if await tg.is_user_authorized():
         print("✅ Вход в Telegram выполнен (сессия найдена).")
-        return
-    if TG_SESSION:
-        raise SystemExit("TG_SESSION задана, но недействительна. Сгенерируй заново в Colab.")
-    print("🔐 Нужен вход в аккаунт для сканера (сессия: %s.session)" % SESSION_FILE)
-    try:
-        phone = (await asyncio.to_thread(
-            input, "Номер телефона в формате +79001234567: ")).strip()
+        return True
+    if sys.stdin is not None and sys.stdin.isatty():
+        print("🔐 Нужен вход в аккаунт для сканера")
+        phone = input("Номер телефона в формате +79001234567: ").strip()
         await tg.send_code_request(phone)
-        code = (await asyncio.to_thread(input, "Код из Telegram: ")).strip()
+        code = input("Код из Telegram: ").strip()
         try:
             await tg.sign_in(phone, code)
         except SessionPasswordNeededError:
-            pw = await asyncio.to_thread(getpass.getpass, "Пароль двухфакторной защиты: ")
-            await tg.sign_in(password=pw)
-    except EOFError:
-        raise SystemExit("Консоль не принимает ввод. Запусти скрипт в обычном терминале (cmd/Terminal).")
-    print("✅ Вход выполнен.")
+            await tg.sign_in(password=getpass.getpass("Пароль двухфакторной защиты: "))
+        print("✅ Вход выполнен.")
+        return True
+    print("⚠️ Сканер не авторизован. Отправь боту команду /login.")
+    return False
 
 
 async def main():
     print("▶ Запуск… Python", sys.version.split()[0])
-    if "ВСТАВЬ" in BOT_TOKEN or not API_ID or "ВСТАВЬ" in API_HASH:
-        raise SystemExit("Заполни BOT_TOKEN, API_ID, API_HASH.")
+    if not BOT_TOKEN or not API_ID or not API_HASH:
+        raise SystemExit("Задай BOT_TOKEN, API_ID, API_HASH.")
     await start_health_server()
-    await asyncio.to_thread(neon_restore)
     load_db()
     init_sellers_db()
-    await ensure_login()
+    authorized = await ensure_login()
     me = await bot.get_me()
-    print(f"✅ Бот @{me.username} запущен. Сканер стартует, первый проход ~1 минута.")
-    tasks = [
-        asyncio.create_task(pipeline_loop()),
-        asyncio.create_task(initial_backfill()),
-        asyncio.create_task(crawl_loop()),
-        asyncio.create_task(neon_sync_loop()),
-    ]
-    if not ONLY_PARSER:
-        tasks.append(asyncio.create_task(scanner_loop()))
+    print(f"✅ Бот @{me.username} запущен.")
+    tasks = [asyncio.create_task(neon_sync_loop())]
+    if authorized:
+        start_scanner()
+    else:
+        try:
+            await bot.send_message(
+                ADMIN_ID, "⚠️ Сканер не авторизован. Отправь /login, чтобы войти в аккаунт.")
+        except Exception as e:
+            print("Не удалось написать админу:", e)
     try:
         await dp.start_polling(bot)
     finally:
-        for t in tasks:
+        for t in tasks + SCANNER_TASKS:
             t.cancel()
         try:
             await asyncio.to_thread(neon_push, list(_SYNC_FILES))
