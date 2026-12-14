@@ -135,6 +135,108 @@ def save_db():
     os.replace(tmp, DB_FILE)
 
 
+
+# ---------------- Neon (Postgres): хранение файлов данных ----------------
+# Если задана переменная DATABASE_URL, data.json и sellers.sqlite3 при старте
+# восстанавливаются из Neon и периодически сохраняются туда. Остальная логика не меняется.
+DATABASE_URL = os.getenv("DATABASE_URL") or ""
+_SYNC_FILES = ("data.json", "sellers.sqlite3")
+_sync_hash: dict = {}
+
+
+def _neon_conn():
+    import psycopg2
+    conn = psycopg2.connect(DATABASE_URL, connect_timeout=15)
+    with conn, conn.cursor() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS bot_files ("
+                  "name text PRIMARY KEY, content bytea NOT NULL, "
+                  "updated timestamptz DEFAULT now())")
+    return conn
+
+
+def neon_restore():
+    if not DATABASE_URL:
+        return
+    import hashlib
+    try:
+        conn = _neon_conn()
+        try:
+            with conn, conn.cursor() as c:
+                for name in _SYNC_FILES:
+                    c.execute("SELECT content FROM bot_files WHERE name=%s", (name,))
+                    row = c.fetchone()
+                    if row:
+                        data = bytes(row[0])
+                        with open(os.path.join(BASE_DIR, name), "wb") as f:
+                            f.write(data)
+                        _sync_hash[name] = hashlib.md5(data).hexdigest()
+                        print(f"☁️ Восстановлено из Neon: {name} ({len(data) // 1024} КБ)")
+        finally:
+            conn.close()
+    except Exception as e:
+        # без успешного восстановления не стартуем, чтобы не затереть данные в Neon пустыми файлами
+        raise SystemExit(f"Не удалось подключиться к Neon: {e}")
+
+
+def _read_snapshot(name):
+    path = os.path.join(BASE_DIR, name)
+    if not os.path.exists(path):
+        return None
+    if name.endswith(".sqlite3"):
+        tmp = path + ".snap"
+        src = sqlite3.connect(path)
+        dst = sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        with open(tmp, "rb") as f:
+            data = f.read()
+        os.remove(tmp)
+        return data
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def neon_push(names):
+    if not DATABASE_URL:
+        return
+    import hashlib
+    import psycopg2
+    conn = _neon_conn()
+    try:
+        with conn, conn.cursor() as c:
+            for name in names:
+                data = _read_snapshot(name)
+                if data is None:
+                    continue
+                h = hashlib.md5(data).hexdigest()
+                if _sync_hash.get(name) == h:
+                    continue
+                c.execute(
+                    "INSERT INTO bot_files (name, content, updated) VALUES (%s, %s, now()) "
+                    "ON CONFLICT (name) DO UPDATE SET content = EXCLUDED.content, updated = now()",
+                    (name, psycopg2.Binary(data)))
+                _sync_hash[name] = h
+    finally:
+        conn.close()
+
+
+async def neon_sync_loop():
+    if not DATABASE_URL:
+        return
+    n = 0
+    while True:
+        await asyncio.sleep(30)
+        n += 1
+        names = ["data.json"] + (["sellers.sqlite3"] if n % 4 == 0 else [])
+        try:
+            await asyncio.to_thread(neon_push, names)
+        except Exception as e:
+            print("⚠️ Neon sync:", e)
+
+
 def get_user(uid: int, tg_user=None) -> dict:
     u = db["users"].setdefault(
         str(uid), {"name": "", "username": "", "expires": None, "ranges": []}
@@ -2161,6 +2263,7 @@ async def main():
     if "ВСТАВЬ" in BOT_TOKEN or not API_ID or "ВСТАВЬ" in API_HASH:
         raise SystemExit("Заполни BOT_TOKEN, API_ID, API_HASH.")
     await start_health_server()
+    await asyncio.to_thread(neon_restore)
     load_db()
     init_sellers_db()
     await ensure_login()
@@ -2170,6 +2273,7 @@ async def main():
         asyncio.create_task(pipeline_loop()),
         asyncio.create_task(initial_backfill()),
         asyncio.create_task(crawl_loop()),
+        asyncio.create_task(neon_sync_loop()),
     ]
     if not ONLY_PARSER:
         tasks.append(asyncio.create_task(scanner_loop()))
@@ -2178,6 +2282,10 @@ async def main():
     finally:
         for t in tasks:
             t.cancel()
+        try:
+            await asyncio.to_thread(neon_push, list(_SYNC_FILES))
+        except Exception as e:
+            print("⚠️ Neon final sync:", e)
 
 
 if __name__ == "__main__":
