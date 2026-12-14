@@ -70,7 +70,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN") or "9141794253:AAGWHu_al8zzzYdkpJOJNhUANeKNen
 API_ID = int(os.getenv("API_ID") or 37507378)          # https://my.telegram.org
 API_HASH = os.getenv("API_HASH") or "b8107b593202ee1dae7ab82a518a4a1c"
 
-ADMIN_ID = int(os.getenv("ADMIN_ID") or 9159992390)
+# Список админов по ID через запятую. Первый — главный (только он может /login).
+ADMIN_IDS = [int(x) for x in re.split(r"[,\s]+", os.getenv("ADMIN_IDS") or "9159992390") if x]
+ADMIN_ID = ADMIN_IDS[0]
 OWNER_USERNAME = "Wolycaiq"
 
 # ---- тарифы: ключ -> (название, дней (0 = навсегда), звёзды, GRAM) ----
@@ -294,7 +296,7 @@ def user_gifts(uid: int) -> list:
 
 
 def has_access(uid: int) -> bool:
-    if uid == ADMIN_ID:
+    if uid in ADMIN_IDS:
         return True
     u = db["users"].get(str(uid))
     if not u:
@@ -320,7 +322,7 @@ def revoke(uid: int):
 
 
 def fmt_expiry(uid: int) -> str:
-    if uid == ADMIN_ID:
+    if uid in ADMIN_IDS:
         return "админ"
     e = db["users"].get(str(uid), {}).get("expires")
     if e is None:
@@ -501,7 +503,7 @@ def kb_main(uid: int) -> Kb:
         sbtn("👤 Подписка", "me", style="primary"),
         sbtn("🎟 Промокод", "promo", style="success"),
     ])
-    if uid == ADMIN_ID:
+    if uid in ADMIN_IDS:
         rows.append([sbtn("⚙️ Админ-панель", "adm", style="danger")])
     return Kb(inline_keyboard=rows)
 
@@ -760,7 +762,7 @@ async def cb_trk_stop(c: CallbackQuery):
 
 @dp.message(Command("admin"))
 async def cmd_admin(m: Message):
-    if m.from_user.id == ADMIN_ID:
+    if m.from_user.id in ADMIN_IDS:
         await m.answer("⚙️ <b>Админ-панель</b>", reply_markup=kb_admin())
 
 
@@ -776,7 +778,7 @@ async def cmd_promo(m: Message):
 
 @dp.message(Command("grant"))
 async def cmd_grant(m: Message):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     parts = (m.text or "").split()
     try:
@@ -793,7 +795,7 @@ async def cmd_grant(m: Message):
 
 @dp.message(Command("revoke"))
 async def cmd_revoke(m: Message):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     parts = (m.text or "").split()
     try:
@@ -912,12 +914,13 @@ async def paid(m: Message, state: FSMContext):
     await m.answer(f"✅ Оплата прошла! Доступ: {fmt_expiry(uid)}")
     await send_menu(m, uid)
     await send_panel(m, uid)
-    try:
-        await bot.send_message(
-            ADMIN_ID, f"💰 Оплата {pay.total_amount} ⭐ ({TARIFFS[key][0].lower()}) "
-                      f"от <code>{uid}</code>")
-    except Exception:
-        pass
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin, f"💰 Оплата {pay.total_amount} ⭐ ({TARIFFS[key][0].lower()}) "
+                       f"от <code>{uid}</code>")
+        except Exception:
+            pass
 
 
 @dp.message(Command("paysupport"))
@@ -935,7 +938,11 @@ async def cb_apply(c: CallbackQuery):
     get_user(uid, c.from_user)
     db["requests"][str(uid)] = {"ts": time.time()}
     save_db()
-    await bot.send_message(ADMIN_ID, request_text(uid), reply_markup=kb_request(uid))
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(admin, request_text(uid), reply_markup=kb_request(uid))
+        except Exception as e:
+            logging.warning("админ %s недоступен: %s", admin, e)
     await show(c, "📨 Заявка отправлена. Как только её рассмотрят — я напишу.", Kb(
         inline_keyboard=[[Btn(text="⬅️ Назад", callback_data="back")]]
     ))
@@ -1009,7 +1016,7 @@ async def cb_toggle(c: CallbackQuery):
 
 # ---------------- админ-панель ----------------
 def admin_only(c: CallbackQuery) -> bool:
-    return c.from_user.id == ADMIN_ID
+    return c.from_user.id in ADMIN_IDS
 
 
 @dp.callback_query(F.data == "adm")
@@ -1036,7 +1043,7 @@ async def cb_adm_new(c: CallbackQuery, state: FSMContext):
 
 @dp.message(AdminSt.new_promo)
 async def st_new_promo(m: Message, state: FSMContext):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     parts = (m.text or "").split()
     try:
@@ -1133,7 +1140,7 @@ async def cb_adm_users(c: CallbackQuery):
         return await c.answer("Нет доступа", show_alert=True)
     lines = []
     for uid_s, u in db["users"].items():
-        if has_access(int(uid_s)) and int(uid_s) != ADMIN_ID:
+        if has_access(int(uid_s)) and int(uid_s) not in ADMIN_IDS:
             uname = f"@{u['username']}" if u.get("username") else html.escape(u.get("name", ""))
             lines.append(f"<code>{uid_s}</code> {uname} — {fmt_expiry(int(uid_s))}")
     text = "👥 <b>Пользователи с доступом</b>\n" + (
@@ -1759,7 +1766,7 @@ async def cmd_random(m: Message):
 
 @dp.message(Command("diag"))
 async def cmd_diag(m: Message):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     import telethon
     status = await m.answer("⏳ Диагностика, это займёт около минуты…")
@@ -1889,9 +1896,9 @@ async def pipeline_loop():
                     rows.append([sbtn("👛 Кошелёк", url=f"https://tonviewer.com/{addr}")])
                 markup = with_menu(Kb(inline_keyboard=rows) if rows else None)
                 user_text = text.rsplit("\nИсточник", 1)[0]
-                targets = [ADMIN_ID]
+                targets = list(ADMIN_IDS)
                 if ONLY_PARSER and not src.startswith("telegram"):
-                    targets += [int(x) for x in list(db["users"]) if int(x) != ADMIN_ID]
+                    targets += [int(x) for x in list(db["users"]) if int(x) not in ADMIN_IDS]
                 links = seller_links(await asyncio.to_thread(search_rows))
                 for uid in targets:
                     if uid in searching or not has_access(uid) or not is_tracking(uid):
@@ -1905,7 +1912,7 @@ async def pipeline_loop():
                         continue
                     try:
                         track(uid, await send_lot(
-                            uid, text if uid == ADMIN_ID else user_text, markup, slug))
+                            uid, text if uid in ADMIN_IDS else user_text, markup, slug))
                         seen_list.extend(ids)
                         save_db()
                     except Exception as e:
@@ -2132,7 +2139,7 @@ async def on_source_message(event):
 
 @dp.message(Command("addsource"))
 async def cmd_addsource(m: Message):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     parts = (m.text or "").split()
     if len(parts) < 2:
@@ -2150,7 +2157,7 @@ async def cmd_addsource(m: Message):
 
 @dp.message(Command("sources"))
 async def cmd_sources(m: Message):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     custom = db.get("sources", [])
     lines = [f"• @{x} (в коде)" for x in SOURCE_BOTS]
@@ -2160,7 +2167,7 @@ async def cmd_sources(m: Message):
 
 @dp.message(Command("delsource"))
 async def cmd_delsource(m: Message):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     parts = (m.text or "").split()
     try:
@@ -2174,7 +2181,7 @@ async def cmd_delsource(m: Message):
 @dp.message(Command("pull"))
 async def cmd_pull(m: Message):
     """/pull — перечитать всю историю источников; /pull 100 — только последние 100 сообщений."""
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     parts = (m.text or "").split()[1:]
     limit = next((int(x) for x in parts if x.isdigit()), None)
@@ -2348,7 +2355,7 @@ async def _search_parser(target: Message, uid: int):
             txt = "Новых лотов по твоим фильтрам не нашлось. Попробуй ослабить фильтры."
         else:
             txt = "Парсер пока ничего не нашёл."
-        if uid == ADMIN_ID:
+        if uid in ADMIN_IDS:
             if parser_error:
                 txt += f"\n⚠️ Парсер: {html.escape(parser_error)}"
             txt += "\nПроверь источник: /sources, затем /pull."
@@ -3175,7 +3182,7 @@ async def cb_pc_set(c: CallbackQuery, state: FSMContext):
 
 @dp.message(CfgSt.value)
 async def st_pc_value(m: Message, state: FSMContext):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     key = (await state.get_data()).get("key")
     raw = (m.text or "").strip()
