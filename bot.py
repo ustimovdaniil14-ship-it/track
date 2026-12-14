@@ -6,8 +6,8 @@ Gift Tracker Bot — поиск подарков на перепродаже (Te
     pip install -U "aiogram>=3.7" telethon
 
 Запуск:
-    python gift_tracker_bot.py
-(при первом запуске Telethon спросит номер телефона и код — это сессия сканера)
+    python bot.py
+(на Render вход в аккаунт сканера делается командой /login в боте)
 
 Секреты лучше задавать переменными окружения BOT_TOKEN, API_ID, API_HASH
 или вписать в константы ниже. Никому их не показывай.
@@ -57,19 +57,21 @@ try:
     )
 except ImportError:
     raise SystemExit("Старый Telethon (нет методов подарков). Выполни: pip install -U telethon")
+try:
+    from telethon.tl.functions.payments import GetUniqueStarGiftRequest
+except ImportError:
+    GetUniqueStarGiftRequest = None
 
 # ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN") or "9141794253:AAGWHu_al8zzzYdkpJOJNhUANeKNenQbI7s"
 API_ID = int(os.getenv("API_ID") or 37507378)          # https://my.telegram.org
 API_HASH = os.getenv("API_HASH") or "b8107b593202ee1dae7ab82a518a4a1c"
 
-ADMIN_ID = int(os.getenv("ADMIN_ID") or 9159992390)   # основной админ
-# Все админы: основной + список из переменной ADMIN_IDS (через запятую)
-ADMIN_IDS = {ADMIN_ID} | {int(x) for x in re.split(r"[,\s;]+", os.getenv("ADMIN_IDS") or "") if x.isdigit()}
+ADMIN_ID = int(os.getenv("ADMIN_ID") or 9159992390)
 OWNER_USERNAME = "Wolycaiq"
 
 # Названия фонов (backdrop), считающиеся чёрными/монохромными (в нижнем регистре)
-BACKDROPS = {"black", "onyx black", "graphite"}
+BACKDROPS = {"black", "onyx black"}
 
 # NFT, которые ищет трекер (пока один). Ключ -> (название в меню, варианты имени в нижнем регистре)
 GIFTS = {
@@ -110,6 +112,7 @@ DB_FILE = os.path.join(BASE_DIR, "data.json")
 TG_SESSION = os.getenv("TG_SESSION") or ""
 SESSION_FILE = os.path.join(BASE_DIR, "scanner")
 # ===============================================
+
 
 # ---------------- Neon (Postgres): хранение файлов данных ----------------
 # Если задана переменная DATABASE_URL, data.json и sellers.sqlite3 при старте
@@ -211,7 +214,6 @@ async def neon_sync_loop():
         except Exception as e:
             print("⚠️ Neon sync:", e)
 
-
 logging.basicConfig(level=logging.INFO)
 bot = Bot(
     BOT_TOKEN,
@@ -220,15 +222,6 @@ bot = Bot(
     ),
 )
 dp = Dispatcher()
-
-async def send_admins(text, **kw):
-    """Отправить сообщение всем админам (ошибки доставки игнорируются)."""
-    for aid in ADMIN_IDS:
-        try:
-            await bot.send_message(aid, text, **kw)
-        except Exception as e:
-            logging.warning("send to admin %s failed: %s", aid, e)
-
 from telethon.sessions import StringSession
 
 # Подтягиваем файлы из Neon ДО создания клиента, чтобы взять сохранённый вход (session.string)
@@ -246,7 +239,6 @@ def _saved_session() -> str:
 _SESSION_STR = _saved_session() or TG_SESSION
 _USE_STRING_SESSION = bool(_SESSION_STR or DATABASE_URL or os.getenv("PORT"))
 tg = TelegramClient(StringSession(_SESSION_STR) if _USE_STRING_SESSION else SESSION_FILE, API_ID, API_HASH)
-
 
 # ---------------- база (json) ----------------
 db: dict = {"users": {}, "promos": {}, "requests": {}}
@@ -290,7 +282,7 @@ def user_gifts(uid: int) -> list:
 
 
 def has_access(uid: int) -> bool:
-    if uid in ADMIN_IDS:
+    if uid == ADMIN_ID:
         return True
     u = db["users"].get(str(uid))
     if not u:
@@ -316,7 +308,7 @@ def revoke(uid: int):
 
 
 def fmt_expiry(uid: int) -> str:
-    if uid in ADMIN_IDS:
+    if uid == ADMIN_ID:
         return "админ"
     e = db["users"].get(str(uid), {}).get("expires")
     if e is None:
@@ -373,6 +365,48 @@ def rbtn(text: str, style: str | None = None):
 
 MENU_BTN = sbtn("🏠 Меню", "menu:new", style="primary")
 
+
+# ---- удаление лишних сообщений ----
+def track(uid: int, msg):
+    """Запоминает сообщение с лотом/статусом, чтобы удалить при следующем поиске."""
+    if msg is not None:
+        feed = get_user(uid).setdefault("feed", [])
+        feed.append(msg.message_id)
+        del feed[:-200]
+        save_db()
+    return msg
+
+
+async def delete_quietly(chat_id: int, ids: list):
+    for i in range(0, len(ids), 100):
+        try:
+            await bot.delete_messages(chat_id, ids[i:i + 100])
+        except Exception as e:  # например, сообщения старше 48 часов
+            logging.warning("delete failed %s: %s", chat_id, e)
+
+
+async def clear_feed(uid: int):
+    u = get_user(uid)
+    ids, u["feed"] = u.get("feed", []), []
+    save_db()
+    await delete_quietly(uid, ids)
+
+
+async def replace_msg(uid: int, slot: str, msg):
+    """Держит в чате только одно сообщение этого типа (меню, панель)."""
+    u = get_user(uid)
+    old, u[slot] = u.get(slot), msg.message_id
+    save_db()
+    if old:
+        await delete_quietly(msg.chat.id, [old])
+
+
+async def drop_user_msg(m: Message):
+    try:
+        await m.delete()
+    except Exception:
+        pass
+
 # ---- состояние трекера (вкл/выкл) ----
 stop_search: set = set()   # кому надо прервать идущий поиск
 
@@ -390,6 +424,7 @@ BTN_SEARCH = "🔎 Искать лоты"
 BTN_STOP = "⏹ Остановить поиск"
 BTN_START = "▶️ Запустить трекер"
 BTN_MENU = "🏠 Меню"
+BTN_REFRESH = "🔄 Обновить лоты"
 
 
 def kb_reply(uid: int):
@@ -397,8 +432,8 @@ def kb_reply(uid: int):
     if not has_access(uid):
         return ReplyKeyboardRemove()
     if is_tracking(uid):
-        rows = [[rbtn(BTN_SEARCH, "success"), rbtn(BTN_STOP, "danger")],
-                [rbtn(BTN_MENU, "primary")]]
+        rows = [[rbtn(BTN_REFRESH, "success"), rbtn(BTN_SEARCH, "primary")],
+                [rbtn(BTN_STOP, "danger"), rbtn(BTN_MENU, "primary")]]
     else:
         rows = [[rbtn(BTN_START, "success")], [rbtn(BTN_MENU, "primary")]]
     return ReplyKeyboardMarkup(
@@ -416,7 +451,7 @@ async def send_panel(m: Message, uid: int, text: str | None = None):
         return
     if text is None:
         text = "🟢 Трекер работает" if is_tracking(uid) else "🔴 Трекер остановлен"
-    await m.answer(text, reply_markup=kb_reply(uid))
+    await replace_msg(uid, "panel", await m.answer(text, reply_markup=kb_reply(uid)))
 
 
 def with_menu(kb: Kb | None = None) -> Kb:
@@ -439,23 +474,21 @@ def kb_main(uid: int) -> Kb:
         trk = sbtn("⏹ Остановить трекер", "trk:toggle", style="danger")
     else:
         trk = sbtn("▶️ Запустить трекер", "trk:toggle", style="success")
-    rows = [[sbtn("🔎 Искать лоты", "search", style="success")], [trk]]
+    rows = [[sbtn("🔎 Искать лоты", "search", style="success")],
+            [sbtn("🔄 Обновить лоты", "search", style="primary")], [trk]]
     if not ONLY_PARSER:
         rows.append([sbtn("🎲 Случайные NFT с маркета", "rnd", style="primary")])
         gon = user_gifts(uid)
         for key, (label, _) in GIFTS.items():
             mark = "✅" if key in gon else "⬜"
             rows.append([sbtn(f"{mark} {label}", f"g:{key}", style="success" if key in gon else None)])
-    for key, (lo, hi) in RANGES.items():
-        mark = "✅" if key in on else "⬜"
-        rows.append([sbtn(f"{mark} {lo}–{hi} ⭐", f"t:{key}", style="success" if key in on else None)])
     rows.append([sbtn("🎛 Фильтры по людям", "flt", style="primary")])
     rows.append([sbtn("📥 Ввести конфиг от друга", "cfg:import", style="primary")])
     rows.append([
         sbtn("👤 Подписка", "me", style="primary"),
         sbtn("🎟 Промокод", "promo", style="success"),
     ])
-    if uid in ADMIN_IDS:
+    if uid == ADMIN_ID:
         rows.append([sbtn("⚙️ Админ-панель", "adm", style="danger")])
     return Kb(inline_keyboard=rows)
 
@@ -484,13 +517,13 @@ def kb_request(uid: int) -> Kb:
 MAIN_TEXT = (
     "🖤 <b>Трекер подарков</b>\n"
     "Ищу NFT <b>Snoop Dogg</b> на перепродаже и присылаю продавца.\n"
-    "Выбери диапазоны для автоуведомлений или жми «Искать лоты»."
+    "Жми «Искать лоты» или включи трекер — лоты будут приходить сами."
 )
 if ONLY_PARSER:
     MAIN_TEXT = (
         "🖤 <b>Трекер подарков</b>\n"
         "Показываю продавцов и лоты, которые нашёл парсер.\n"
-        "Выбери диапазоны цен для автоуведомлений или жми «Искать лоты»."
+        "Жми «Искать лоты» или включи трекер — лоты будут приходить сами."
     )
 GUEST_TEXT = "🖤 <b>Трекер подарков</b>\nДоступ к трекеру — по подписке или по заявке."
 
@@ -504,9 +537,10 @@ async def show(c: CallbackQuery, text: str, markup: Kb | None = None):
 
 async def send_menu(m: Message, uid: int):
     if has_access(uid):
-        await m.answer(MAIN_TEXT, reply_markup=kb_main(uid))
+        msg = await m.answer(MAIN_TEXT, reply_markup=kb_main(uid))
     else:
-        await m.answer(GUEST_TEXT, reply_markup=kb_guest())
+        msg = await m.answer(GUEST_TEXT, reply_markup=kb_guest())
+    await replace_msg(uid, "menu", msg)
 
 
 # ---------------- состояния ----------------
@@ -539,7 +573,7 @@ def start_scanner():
 
 @dp.message(Command("login"))
 async def cmd_login(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     if await tg.is_user_authorized():
         await m.answer("✅ Сканер уже авторизован.")
@@ -551,13 +585,13 @@ async def cmd_login(m: Message):
 
 @dp.message(Command("cancel"))
 async def cmd_cancel_login(m: Message):
-    if m.from_user.id in ADMIN_IDS and _login["step"]:
+    if m.from_user.id == ADMIN_ID and _login["step"]:
         _login.update(step=None, phone=None, hash=None)
         await m.answer("Вход отменён.")
 
 
 def _is_login_input(m: Message) -> bool:
-    return bool(m.from_user and m.from_user.id in ADMIN_IDS and _login["step"]
+    return bool(m.from_user and m.from_user.id == ADMIN_ID and _login["step"]
                 and m.text and not m.text.startswith("/"))
 
 
@@ -635,11 +669,9 @@ async def msg_stop(m: Message, state: FSMContext):
     await state.clear()
     stop_search.add(uid)
     set_tracking(uid, False)
-    await m.answer(
-        "⏹ <b>Поиск и трекер остановлены.</b>\nАвтоуведомления не приходят. "
-        "Чтобы включить снова — «▶️ Запустить трекер».",
-        reply_markup=kb_reply(uid),
-    )
+    await drop_user_msg(m)
+    await send_panel(m, uid, "⏹ <b>Поиск и трекер остановлены.</b>\nАвтоуведомления не приходят. "
+                             "Чтобы включить снова — «▶️ Запустить трекер».")
 
 
 @dp.message(F.text == BTN_START)
@@ -649,22 +681,24 @@ async def msg_start_tracker(m: Message, state: FSMContext):
         return
     await state.clear()
     set_tracking(uid, True)
-    await m.answer("▶️ <b>Трекер запущен.</b> Новые лоты снова будут приходить.",
-                   reply_markup=kb_reply(uid))
+    await drop_user_msg(m)
+    await send_panel(m, uid, "▶️ <b>Трекер запущен.</b> Новые лоты снова будут приходить.")
 
 
 @dp.message(F.text == BTN_MENU)
 async def msg_menu(m: Message, state: FSMContext):
     await state.clear()
+    await drop_user_msg(m)
     await send_menu(m, m.from_user.id)
 
 
-@dp.message(F.text == BTN_SEARCH)
+@dp.message(F.text.in_({BTN_SEARCH, BTN_REFRESH}))
 async def msg_search(m: Message, state: FSMContext):
     uid = m.from_user.id
     if not has_access(uid):
         return
     await state.clear()
+    await drop_user_msg(m)
     if ONLY_PARSER:
         return await search_parser(m, uid)
     status = await m.answer("⏳ Ищу лоты…")
@@ -689,6 +723,17 @@ async def cb_trk_toggle(c: CallbackQuery):
     await send_panel(c.message, uid)
 
 
+@dp.callback_query(F.data == "seen:reset")
+async def cb_seen_reset(c: CallbackQuery):
+    uid = c.from_user.id
+    if not has_access(uid):
+        return await c.answer("Нет доступа", show_alert=True)
+    get_user(uid)["seen"] = []
+    save_db()
+    await c.answer("Список показанных очищен")
+    await search_parser(c.message, uid)
+
+
 @dp.callback_query(F.data == "trk:stop")
 async def cb_trk_stop(c: CallbackQuery):
     uid = c.from_user.id
@@ -697,12 +742,12 @@ async def cb_trk_stop(c: CallbackQuery):
     stop_search.add(uid)
     set_tracking(uid, False)
     await c.answer("Останавливаю…")
-    await c.message.answer("⏹ <b>Поиск и трекер остановлены.</b>", reply_markup=kb_reply(uid))
+    await send_panel(c.message, uid, "⏹ <b>Поиск и трекер остановлены.</b>")
 
 
 @dp.message(Command("admin"))
 async def cmd_admin(m: Message):
-    if m.from_user.id in ADMIN_IDS:
+    if m.from_user.id == ADMIN_ID:
         await m.answer("⚙️ <b>Админ-панель</b>", reply_markup=kb_admin())
 
 
@@ -718,7 +763,7 @@ async def cmd_promo(m: Message):
 
 @dp.message(Command("grant"))
 async def cmd_grant(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     parts = (m.text or "").split()
     try:
@@ -735,7 +780,7 @@ async def cmd_grant(m: Message):
 
 @dp.message(Command("revoke"))
 async def cmd_revoke(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     parts = (m.text or "").split()
     try:
@@ -783,7 +828,7 @@ async def cb_apply(c: CallbackQuery):
     get_user(uid, c.from_user)
     db["requests"][str(uid)] = {"ts": time.time()}
     save_db()
-    await send_admins(request_text(uid), reply_markup=kb_request(uid))
+    await bot.send_message(ADMIN_ID, request_text(uid), reply_markup=kb_request(uid))
     await show(c, "📨 Заявка отправлена. Как только её рассмотрят — я напишу.", Kb(
         inline_keyboard=[[Btn(text="⬅️ Назад", callback_data="back")]]
     ))
@@ -857,7 +902,7 @@ async def cb_toggle(c: CallbackQuery):
 
 # ---------------- админ-панель ----------------
 def admin_only(c: CallbackQuery) -> bool:
-    return c.from_user.id in ADMIN_IDS
+    return c.from_user.id == ADMIN_ID
 
 
 @dp.callback_query(F.data == "adm")
@@ -884,7 +929,7 @@ async def cb_adm_new(c: CallbackQuery, state: FSMContext):
 
 @dp.message(AdminSt.new_promo)
 async def st_new_promo(m: Message, state: FSMContext):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     parts = (m.text or "").split()
     try:
@@ -981,7 +1026,7 @@ async def cb_adm_users(c: CallbackQuery):
         return await c.answer("Нет доступа", show_alert=True)
     lines = []
     for uid_s, u in db["users"].items():
-        if has_access(int(uid_s)) and int(uid_s) not in ADMIN_IDS:
+        if has_access(int(uid_s)) and int(uid_s) != ADMIN_ID:
             uname = f"@{u['username']}" if u.get("username") else html.escape(u.get("name", ""))
             lines.append(f"<code>{uid_s}</code> {uname} — {fmt_expiry(int(uid_s))}")
     text = "👥 <b>Пользователи с доступом</b>\n" + (
@@ -1238,6 +1283,62 @@ async def nft_image(slug: str):
     return data
 
 
+bd_cache: dict = {}
+bd_failed: dict = {}   # не удалось узнать фон: повтор через 10 минут
+BD_RE = re.compile(r"Backdrop\s*</th>\s*<td[^>]*>(.*?)</td>", re.I | re.S)
+
+
+def _clean_bd(name: str) -> str:
+    name = html.unescape(re.sub(r"<[^>]+>", " ", name or ""))
+    name = re.sub(r"\s*\d+(?:[.,]\d+)?\s*%\s*$", "", name.strip())
+    return re.sub(r"\s+", " ", name).strip()
+
+
+async def nft_backdrop(slug: str):
+    """Название фона NFT (например «Onyx Black»). Сначала через Telegram, затем со страницы t.me/nft."""
+    if not slug:
+        return None
+    if slug in bd_cache:
+        return bd_cache[slug]
+    if time.time() - bd_failed.get(slug, 0) < 600:
+        return None
+    name = None
+    if GetUniqueStarGiftRequest is not None:
+        try:
+            res = await tg(GetUniqueStarGiftRequest(slug=slug))
+            for a in getattr(getattr(res, "gift", None), "attributes", None) or []:
+                if isinstance(a, tl.StarGiftAttributeBackdrop):
+                    name = a.name
+                    break
+        except FloodWaitError as e:
+            await asyncio.sleep(min(e.seconds, 30))
+        except Exception:
+            logging.warning("backdrop via telegram failed for %s", slug)
+    if not name:
+        try:
+            timeout = aiohttp.ClientTimeout(total=12)
+            async with aiohttp.ClientSession(
+                timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}
+            ) as sess:
+                async with sess.get(f"https://t.me/nft/{slug}") as r:
+                    if r.status == 200:
+                        m = BD_RE.search(await r.text())
+                        if m:
+                            name = m.group(1)
+        except Exception:
+            logging.warning("backdrop via page failed for %s", slug)
+    name = _clean_bd(name) if name else None
+    if name:
+        if len(bd_cache) > 5000:
+            bd_cache.clear()
+        bd_cache[slug] = name
+        with _conn() as c:
+            c.execute("INSERT OR REPLACE INTO backdrops VALUES(?,?)", (slug, name))
+    else:
+        bd_failed[slug] = time.time()
+    return name
+
+
 async def send_lot(chat_id: int, text: str, markup, slug: str | None = None):
     """Шлёт лот с картинкой NFT (если удалось достать), иначе просто текстом."""
     if slug:
@@ -1297,7 +1398,6 @@ def lot_text(lot: dict) -> str:
         seller = html.escape(lot.get("oname") or "владелец по кошельку")
     return (
         f"🖤 <b>{html.escape(lot['title'])} #{lot['num']}</b>\n"
-        f"Цена: <b>{fmt_price(lot)}</b>\n"
         f"Модель: {html.escape(lot.get('model', '—'))}\n"
         f"Фон: {html.escape(lot.get('backdrop', '—'))}\n"
         f"Узор: {html.escape(lot.get('pattern', '—'))}\n"
@@ -1429,8 +1529,7 @@ async def notify(lot: dict):
     text = lot_text(lot)
     markup = lot_kb(lot)
     for uid_s, u in list(db["users"].items()):
-        if (lot["range"] in u.get("ranges", [])
-                and lot["gift"] in u.get("gifts", list(GIFTS))
+        if (lot["gift"] in u.get("gifts", list(GIFTS))
                 and u.get("tracking", True)
                 and has_access(int(uid_s))):
             try:
@@ -1464,7 +1563,9 @@ async def scanner_loop():
             if not err_reported:
                 err_reported = True
                 try:
-                    await send_admins(f"⚠️ Сканер упал: <code>{html.escape(type(e).__name__)}: "
+                    await bot.send_message(
+                        ADMIN_ID,
+                        f"⚠️ Сканер упал: <code>{html.escape(type(e).__name__)}: "
                         f"{html.escape(str(e))[:500]}</code>\nПодробности в консоли.",
                     )
                 except Exception:
@@ -1487,14 +1588,13 @@ async def cb_search(c: CallbackQuery):
     except Exception:
         logging.exception("manual search failed")
         return await status.edit_text("⚠️ Ошибка поиска, попробуй позже.")
-    keys = get_user(uid)["ranges"] or list(RANGES)
     gon = user_gifts(uid)
     mine = sorted(
-        (l for l in lots if l["range"] in keys and l["gift"] in gon),
-        key=lambda l: l["price"],
+        (l for l in lots if l["gift"] in gon),
+        key=lambda l: l["price"] or 0,
     )
     if not mine:
-        return await status.edit_text("Ничего не нашёл по выбранным диапазонам.")
+        return await status.edit_text("Ничего не нашёл.")
     shown = mine[:15]
     await status.edit_text(f"🔎 Найдено: <b>{len(mine)}</b> (показываю {len(shown)}, от дешёвых)")
     for lot in shown:
@@ -1605,7 +1705,7 @@ async def cmd_random(m: Message):
 
 @dp.message(Command("diag"))
 async def cmd_diag(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     import telethon
     status = await m.answer("⏳ Диагностика, это займёт около минуты…")
@@ -1660,6 +1760,8 @@ def init_sellers_db():
                 notified INTEGER DEFAULT 0,
                 UNIQUE(address, username, nft))"""
         )
+        c.execute("CREATE TABLE IF NOT EXISTS backdrops(slug TEXT PRIMARY KEY, name TEXT)")
+        bd_cache.update(c.execute("SELECT slug,name FROM backdrops").fetchall())
 
 
 def add_seller(source, username, address, nft, price, notified=0) -> bool:
@@ -1722,8 +1824,6 @@ async def pipeline_loop():
                     text += f"Кошелёк: <code>{html.escape(addr)}</code>\n"
                 if nft:
                     text += f"NFT: {html.escape(nft)}\n"
-                if price:
-                    text += f"Цена: {html.escape(price)}\n"
                 text += f"Источник: {html.escape(src)}"
                 slug = slug_from_nft(nft)
                 rows = []
@@ -1734,31 +1834,29 @@ async def pipeline_loop():
                 if addr:
                     rows.append([sbtn("👛 Кошелёк", url=f"https://tonviewer.com/{addr}")])
                 markup = with_menu(Kb(inline_keyboard=rows) if rows else None)
-                for _aid in ADMIN_IDS:
-                    if is_tracking(_aid):
-                        try:
-                            await send_lot(_aid, text, markup, slug)
-                        except Exception as e:
-                            logging.warning("pipeline send failed: %s", e)
+                user_text = text.rsplit("\nИсточник", 1)[0]
+                targets = [ADMIN_ID]
                 if ONLY_PARSER and not src.startswith("telegram"):
-                    eq = price_to_eq(price)
-                    user_text = text.rsplit("\nИсточник", 1)[0]
-                    for uid_s, u in list(db["users"].items()):
-                        uid = int(uid_s)
-                        rngs = u.get("ranges", [])
-                        if (uid in ADMIN_IDS or not rngs or not has_access(uid)
-                                or not u.get("tracking", True)):
-                            continue
-                        if eq is not None and range_of(eq) not in rngs:
-                            continue
-                        ok, _ = await seller_check(get_filters(uid), user, addr, nft, {"n": 10})
-                        if not ok:
-                            continue
-                        try:
-                            await send_lot(uid, user_text, markup, slug)
-                        except Exception as e:
-                            logging.warning("user send failed %s: %s", uid, e)
-                        await asyncio.sleep(0.05)
+                    targets += [int(x) for x in list(db["users"]) if int(x) != ADMIN_ID]
+                links = seller_links(await asyncio.to_thread(search_rows))
+                for uid in targets:
+                    if not has_access(uid) or not is_tracking(uid):
+                        continue
+                    seen_list = get_user(uid).setdefault("seen", [])
+                    ids = seller_ids(user, addr, links)
+                    if ids & set(seen_list):
+                        continue
+                    ok, _ = await seller_check(get_filters(uid), user, addr, nft, {"n": 10, "bd": 3})
+                    if not ok:
+                        continue
+                    try:
+                        track(uid, await send_lot(
+                            uid, text if uid == ADMIN_ID else user_text, markup, slug))
+                        seen_list.extend(ids)
+                        save_db()
+                    except Exception as e:
+                        logging.warning("send failed %s: %s", uid, e)
+                    await asyncio.sleep(0.05)
                 await asyncio.to_thread(mark_seller, rid, user or None)
         except Exception:
             logging.exception("pipeline error")
@@ -1774,7 +1872,7 @@ async def cb_adm_sell(c: CallbackQuery):
     lines = []
     for user, addr, nft, price, src in rows:
         who = f"@{user}" if user else (addr[:10] + "…" if addr else "—")
-        lines.append(f"{html.escape(who)} · {html.escape(nft or '—')} · {html.escape(price or '—')}")
+        lines.append(f"{html.escape(who)} · {html.escape(nft or '—')}")
     text = (
         f"🕵️ <b>Парсер продавцов</b>\nВ таблице: {await asyncio.to_thread(seller_count)}\n"
         f"Источник: {', '.join('@' + x for x in all_sources()) or 'нет'}\n\n"
@@ -1926,12 +2024,15 @@ async def initial_backfill():
     for name in all_sources():
         try:
             scanned, found, _ = await backfill_source(name)
-            await send_admins(f"📥 @{name}: прочитано сообщений {scanned}, найдено продавцов {found}."
+            await bot.send_message(
+                ADMIN_ID, f"📥 @{name}: прочитано сообщений {scanned}, найдено продавцов {found}."
             )
         except Exception as e:
             logging.exception("backfill failed for %s", name)
             try:
-                await send_admins(f"⚠️ Не смог прочитать историю @{html.escape(name)}: "
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"⚠️ Не смог прочитать историю @{html.escape(name)}: "
                     f"<code>{html.escape(type(e).__name__)}: {html.escape(str(e))[:300]}</code>\n"
                     "Открой этого бота со своего аккаунта и нажми Start.",
                 )
@@ -1977,7 +2078,7 @@ async def on_source_message(event):
 
 @dp.message(Command("addsource"))
 async def cmd_addsource(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     parts = (m.text or "").split()
     if len(parts) < 2:
@@ -1995,7 +2096,7 @@ async def cmd_addsource(m: Message):
 
 @dp.message(Command("sources"))
 async def cmd_sources(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     custom = db.get("sources", [])
     lines = [f"• @{x} (в коде)" for x in SOURCE_BOTS]
@@ -2005,7 +2106,7 @@ async def cmd_sources(m: Message):
 
 @dp.message(Command("delsource"))
 async def cmd_delsource(m: Message):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     parts = (m.text or "").split()
     try:
@@ -2019,7 +2120,7 @@ async def cmd_delsource(m: Message):
 @dp.message(Command("pull"))
 async def cmd_pull(m: Message):
     """/pull — перечитать всю историю источников; /pull 100 — только последние 100 сообщений."""
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     parts = (m.text or "").split()[1:]
     limit = next((int(x) for x in parts if x.isdigit()), None)
@@ -2073,7 +2174,7 @@ def price_to_eq(price: str):
     return int(val * STARS_PER_TON) if m.group(2).upper() == "TON" else int(val)
 
 
-def search_rows(limit=200):
+def search_rows(limit=-1):   # -1 = вся таблица
     srcs = [f"bot:@{x}" for x in all_sources()]
     if not srcs:
         return []
@@ -2086,54 +2187,105 @@ def search_rows(limit=200):
         ).fetchall()
 
 
+def seller_links(rows) -> dict:
+    """Связывает юзернейм и кошелёк одного продавца."""
+    links: dict = {}
+    for user, addr, *_ in rows:
+        if user and addr:
+            links.setdefault(user.lower(), set()).add(addr)
+            links.setdefault(addr, set()).add(user.lower())
+    return links
+
+
+def seller_ids(user, addr, links: dict) -> set:
+    ids = {x for x in ((user or "").lstrip("@").lower(), addr or "") if x}
+    for x in list(ids):
+        ids |= links.get(x, set())
+    return ids
+
+
+searching: set = set()   # у кого поиск уже идёт (защита от двойного нажатия)
+
+
 async def search_parser(target: Message, uid: int):
+    if uid in searching:
+        return
+    searching.add(uid)
+    try:
+        await clear_feed(uid)
+        await _search_parser(target, uid)
+    finally:
+        searching.discard(uid)
+
+
+async def _search_parser(target: Message, uid: int):
+    """Показывает ТОЛЬКО новых продавцов: тех, кого уже показывали, пропускает."""
     stop_search.discard(uid)
-    status = await target.answer("⏳ Смотрю данные парсера…", reply_markup=kb_stop())
+    status = track(uid, await target.answer("⏳ Ищу новых продавцов…", reply_markup=kb_stop()))
     f = get_filters(uid)
     active = filters_active(f)
-    rows = await asyncio.to_thread(search_rows, 600 if active else 200)
-    keys = get_user(uid)["ranges"]
-    budget = {"n": PREM_LOOKUPS_PER_SEARCH}
-    shown = []
+    u = get_user(uid)
+    seen_list = u.setdefault("seen", [])
+    seen_set = set(seen_list)
+    rows = await asyncio.to_thread(search_rows)
+    links = seller_links(rows)
+    budget = {"n": PREM_LOOKUPS_PER_SEARCH, "bd": BD_LOOKUPS_PER_SEARCH}
+    shown, batch = [], set()
     for user, addr, nft, price, src in rows:
         if uid in stop_search:
             break
-        eq = price_to_eq(price)
-        if keys and eq is not None and range_of(eq) not in keys:
+        ids = seller_ids(user, addr, links)
+        if not ids or ids & seen_set or ids & batch:
             continue
         ok, user = await seller_check(f, user, addr, nft, budget)
         if not ok:
             continue
-        shown.append((user, addr, nft, price, src))
+        ids |= seller_ids(user, addr, links)
+        if ids & seen_set or ids & batch:
+            continue
+        batch |= ids
+        shown.append((ids, user, addr, nft, src))
         if len(shown) >= 15:
             break
     if uid in stop_search:
         stop_search.discard(uid)
         return await status.edit_text("⏹ Поиск остановлен.", reply_markup=with_menu())
     if not shown:
-        txt = "Парсер пока ничего не нашёл."
-        if active:
-            txt = "По твоим фильтрам лотов не нашлось. Попробуй ослабить фильтры."
-        if uid in ADMIN_IDS:
+        if active and f.get("black_only") and budget["bd"] <= 0:
+            txt = ("🖤 Проверил часть лотов — чёрных фонов пока не нашлось. "
+                   "Нажми «Обновить лоты», проверю следующие.")
+        elif seen_set and not active:
+            txt = "Новых продавцов пока нет — все, что нашёл парсер, ты уже видел."
+        elif active:
+            txt = "Новых лотов по твоим фильтрам не нашлось. Попробуй ослабить фильтры."
+        else:
+            txt = "Парсер пока ничего не нашёл."
+        if uid == ADMIN_ID:
             txt += "\nПроверь источник: /sources, затем /pull."
-        return await status.edit_text(txt, reply_markup=Kb(inline_keyboard=[
-            [sbtn("🎛 Фильтры по людям", "flt", style="primary")], [MENU_BTN]]))
+        kb_rows = [[sbtn("🔄 Обновить лоты", "search", style="success")]]
+        if seen_set:
+            kb_rows.append([sbtn("♻️ Показать всех заново", "seen:reset", style="danger")])
+        kb_rows.append([sbtn("🎛 Фильтры по людям", "flt", style="primary")])
+        kb_rows.append([MENU_BTN])
+        return await status.edit_text(txt, reply_markup=Kb(inline_keyboard=kb_rows))
     await status.edit_text(
-        f"🔎 Найдено парсером: <b>{len(shown)}</b> (последние)" + (" · с фильтрами 🎛" if active else ""),
+        f"🔎 Новых продавцов: <b>{len(shown)}</b>" + (" · с фильтрами 🎛" if active else ""),
         reply_markup=kb_stop())
     stopped = False
-    for user, addr, nft, price, src in shown:
+    sent = 0
+    for ids, user, addr, nft, src in shown:
         if uid in stop_search:
             stopped = True
             break
         if not user and addr:
             names = await wallet_usernames(addr)
             user = names[0] if names else ""
+            if user.lower() in seen_set:   # этот человек уже был
+                seen_list.extend(ids)
+                continue
         text = "🕵️ <b>Лот</b>\n"
         if nft:
             text += f"NFT: {html.escape(nft)}\n"
-        if price:
-            text += f"Цена: {html.escape(price)}\n"
         text += f"Продавец: @{user}\n" if user else "Продавец: юзернейм не найден\n"
         if addr:
             text += f"Кошелёк: <code>{html.escape(addr)}</code>"
@@ -2145,21 +2297,31 @@ async def search_parser(target: Message, uid: int):
             btns.append([sbtn("🎁 Открыть NFT", url=f"https://t.me/nft/{slug}", style="primary")])
         if addr:
             btns.append([sbtn("👛 Кошелёк", url=f"https://tonviewer.com/{addr}")])
-        await send_lot(target.chat.id, text,
-                       with_menu(Kb(inline_keyboard=btns) if btns else None), slug)
+        track(uid, await send_lot(target.chat.id, text,
+                                  with_menu(Kb(inline_keyboard=btns) if btns else None), slug))
+        ids = ids | ({user.lower()} if user else set())
+        seen_list.extend(ids)
+        seen_set |= ids
+        sent += 1
         await asyncio.sleep(0.1)
     stop_search.discard(uid)
-    try:
-        await status.edit_text(
-            ("⏹ Поиск остановлен." if stopped
-             else f"✅ Показано лотов: <b>{len(shown)}</b>"),
-            reply_markup=with_menu())
-    except Exception:
-        pass
+    if len(seen_list) > 20000:
+        del seen_list[:len(seen_list) - 20000]
+    save_db()
+    await delete_quietly(target.chat.id, [status.message_id])
+    track(uid, await target.answer(
+        "⏹ Поиск остановлен." if stopped else f"✅ Показано новых продавцов: <b>{sent}</b>",
+        reply_markup=Kb(inline_keyboard=[
+            [sbtn("🔄 Обновить лоты", "search", style="success")],
+            [sbtn("🎛 Фильтры по людям", "flt", style="primary")],
+            [MENU_BTN],
+        ])))
 
 
 # ---------------- фильтры по людям и общие конфиги ----------------
-FILTER_DEFAULTS = {"premium": "any", "need_username": False, "nft_min": 0, "nft_max": 0, "marks": []}
+FILTER_DEFAULTS = {"premium": "any", "need_username": False, "nft_min": 0, "nft_max": 0, "marks": [],
+                   "black_only": False}
+BD_LOOKUPS_PER_SEARCH = 60         # максимум новых проверок фона NFT за один поиск
 NFT_MIN_STEPS = [0, 2, 3, 5, 10]
 NFT_MAX_STEPS = [0, 1, 3, 5, 10, 20]
 PREM_TTL = 12 * 3600               # сколько часов помним, есть ли у человека Premium
@@ -2249,6 +2411,21 @@ async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
         return True, user
     if f["marks"] and row_mark(nft) not in f["marks"]:
         return False, user
+    if f.get("black_only"):
+        slug = slug_from_nft(nft)
+        if not slug:
+            return False, user
+        if slug not in bd_cache:
+            if time.time() - bd_failed.get(slug, 0) < 600:
+                return False, user
+            if budget is not None and budget.get("bd", 0) <= 0:
+                return False, user
+            if budget is not None:
+                budget["bd"] = budget.get("bd", 0) - 1
+            await asyncio.sleep(0.3)
+        bd = await nft_backdrop(slug)
+        if not bd or bd.lower() not in BACKDROPS:
+            return False, user
     if f["nft_min"] or f["nft_max"]:
         n = await asyncio.to_thread(seller_nft_count, user, addr)
         if f["nft_min"] and n < f["nft_min"]:
@@ -2281,8 +2458,6 @@ PREM_LABEL = {"any": "любой", "yes": "только с Premium", "no": "то
 
 def filters_text(uid: int) -> str:
     f = get_filters(uid)
-    rng = get_user(uid)["ranges"]
-    rng_txt = ", ".join(f"{RANGES[k][0]}–{RANGES[k][1]}⭐" for k in RANGES if k in rng) or "все"
     nmin = f["nft_min"] or "—"
     nmax = f["nft_max"] or "∞"
     return (
@@ -2290,8 +2465,9 @@ def filters_text(uid: int) -> str:
         f"👑 Premium: {PREM_LABEL[f['premium']]}\n"
         f"🔗 Только с @юзернеймом: {'да' if f['need_username'] else 'нет'}\n"
         f"📦 Сколько NFT у продавца: от {nmin} до {nmax}\n"
+        f"🖤 Только чёрные фоны: {'да' if f.get('black_only') else 'нет'}\n"
         f"🏷 Рейтинг (метка парсера): {' '.join(f['marks']) or 'любая'}\n"
-        f"💰 Цены: {rng_txt}\n\n"
+        "\n"
         "Фильтры работают и в «Искать лоты», и в автоуведомлениях."
     )
 
@@ -2299,6 +2475,8 @@ def filters_text(uid: int) -> str:
 def kb_filters(uid: int) -> Kb:
     f = get_filters(uid)
     rows = [
+        [sbtn(f"🖤 Только чёрные фоны: {'да' if f.get('black_only') else 'нет'}", "flt:black",
+              style="success" if f.get("black_only") else "primary")],
         [sbtn(f"👑 Premium: {PREM_LABEL[f['premium']]}", "flt:prem", style="primary")],
         [Btn(text=f"🔗 Только с @юзернеймом: {'да' if f['need_username'] else 'нет'}",
              callback_data="flt:user")],
@@ -2357,6 +2535,8 @@ async def cb_flt_action(c: CallbackQuery):
         f["premium"] = {"any": "yes", "yes": "no", "no": "any"}[f["premium"]]
     elif act == "user":
         f["need_username"] = not f["need_username"]
+    elif act == "black":
+        f["black_only"] = not f.get("black_only", False)
     elif act == "nmin":
         f["nft_min"] = _next(NFT_MIN_STEPS, f["nft_min"])
         if f["nft_max"] and f["nft_min"] > f["nft_max"]:
@@ -2669,14 +2849,15 @@ async def crawl_loop():
                 err = r.get("error", "") or (
                     f"база не переключена: {r['db_warn']}" if r.get("db_warn") else "")
                 if err and err != _crawl_err["last"]:
-                    await send_admins(f"⚠️ Автосбор парсера: {html.escape(err)}")
+                    await bot.send_message(ADMIN_ID, f"⚠️ Автосбор парсера: {html.escape(err)}")
                 _crawl_err["last"] = err
             except Exception as e:
                 logging.exception("crawl loop")
                 if str(e) != _crawl_err["last"]:
                     _crawl_err["last"] = str(e)
                     try:
-                        await send_admins(f"⚠️ Автосбор парсера: <code>{html.escape(str(e))[:300]}</code>")
+                        await bot.send_message(
+                            ADMIN_ID, f"⚠️ Автосбор парсера: <code>{html.escape(str(e))[:300]}</code>")
                     except Exception:
                         pass
         await asyncio.sleep(max(60, int(cfg["interval"]) * 60))
@@ -2883,7 +3064,7 @@ async def cb_pc_set(c: CallbackQuery, state: FSMContext):
 
 @dp.message(CfgSt.value)
 async def st_pc_value(m: Message, state: FSMContext):
-    if m.from_user.id not in ADMIN_IDS:
+    if m.from_user.id != ADMIN_ID:
         return
     key = (await state.get_data()).get("key")
     raw = (m.text or "").strip()
@@ -2964,7 +3145,8 @@ async def main():
         start_scanner()
     else:
         try:
-            await send_admins("⚠️ Сканер не авторизован. Отправь /login, чтобы войти в аккаунт.")
+            await bot.send_message(
+                ADMIN_ID, "⚠️ Сканер не авторизован. Отправь /login, чтобы войти в аккаунт.")
         except Exception as e:
             print("Не удалось написать админу:", e)
     try:
@@ -2976,6 +3158,7 @@ async def main():
             await asyncio.to_thread(neon_push, list(_SYNC_FILES))
         except Exception as e:
             print("⚠️ Neon final sync:", e)
+
 
 
 if __name__ == "__main__":
