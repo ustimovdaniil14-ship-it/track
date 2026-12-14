@@ -522,7 +522,6 @@ def kb_admin() -> Kb:
         [Btn(text="📋 Промокоды", callback_data="adm:promos")],
         [Btn(text="📨 Заявки", callback_data="adm:reqs")],
         [Btn(text="👥 Пользователи", callback_data="adm:users")],
-        [Btn(text="🎁 База подарков", callback_data="gdb:l:1")],
         [Btn(text="🕵️ Парсер продавцов", callback_data="adm:sell")],
         [Btn(text="🖥 Просмотр парсера", callback_data="pm:open"),
          Btn(text="⚙️ Конфиг парсера", callback_data="pc")],
@@ -592,11 +591,11 @@ class UserSt(StatesGroup):
     promo = State()
     cfgcode = State()
     template = State()
+    gsearch = State()
 
 
 class AdminSt(StatesGroup):
     new_promo = State()
-    gname = State()
     give_user = State()
 
 
@@ -2511,7 +2510,8 @@ GIFTS_PER_PERSON = 4     # больше не влезает в одно сооб
 
 async def person_gifts(rows, links: dict, ids: set, main_nft: str, f: dict, budget) -> list:
     """Подарки одного продавца из таблицы парсера (с учётом фильтров по метке и фону)."""
-    only_gift = dict(FILTER_DEFAULTS, marks=f["marks"], black_only=f.get("black_only", False))
+    only_gift = dict(FILTER_DEFAULTS, marks=f["marks"], black_only=f.get("black_only", False),
+                     gifts=f.get("gifts", []))
     found = {slug_from_nft(main_nft) or main_nft: main_nft} if main_nft else {}
     for user, addr, nft, price, src in rows:
         key = slug_from_nft(nft) or nft
@@ -2543,7 +2543,7 @@ def person_line(num: int, user: str, addr: str, gifts: list) -> str:
 
 # ---------------- фильтры по людям и общие конфиги ----------------
 FILTER_DEFAULTS = {"premium": "any", "need_username": False, "nft_min": 0, "nft_max": 0, "marks": [],
-                   "black_only": False}
+                   "black_only": False, "gifts": []}
 BD_LOOKUPS_PER_SEARCH = 60         # максимум новых проверок фона NFT за один поиск
 NFT_MIN_STEPS = [0, 2, 3, 5, 10]
 NFT_MAX_STEPS = [0, 1, 3, 5, 10, 20]
@@ -2560,6 +2560,7 @@ def get_filters(uid: int) -> dict:
     f = dict(FILTER_DEFAULTS)
     f.update(get_user(uid).get("filters", {}))
     f["marks"] = list(f["marks"])
+    f["gifts"] = list(f.get("gifts") or [])
     return f
 
 
@@ -2633,12 +2634,20 @@ def _unchecked(budget, nft) -> None:
         budget.setdefault("skipped", set()).add(nft)
 
 
+def gift_name_of(nft) -> str:
+    """«Snoop Dogg #217621 🟩» -> «snoop dogg»."""
+    mm = re.match(r"\s*(.*?)\s*#\d+", nft or "")
+    return mm.group(1).strip().lower() if mm else ""
+
+
 async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
     """Проходит ли продавец фильтры. Возвращает (ок, юзернейм — возможно, найденный по кошельку)."""
     user = (user or "").lstrip("@")
     if not filters_active(f):
         return True, user
     if f["marks"] and row_mark(nft) not in f["marks"]:
+        return False, user
+    if f.get("gifts") and gift_name_of(nft) not in {g.lower() for g in f["gifts"]}:
         return False, user
     if f.get("black_only"):
         slug = slug_from_nft(nft)
@@ -2692,6 +2701,15 @@ async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
 PREM_LABEL = {"any": "любой", "yes": "только с Premium", "no": "только без Premium"}
 
 
+def gifts_label(f: dict, limit: int = 0) -> str:
+    g = f.get("gifts") or []
+    if not g:
+        return "все"
+    if limit and len(g) > limit:
+        return ", ".join(g[:limit]) + f" и ещё {len(g) - limit}"
+    return ", ".join(g) if limit else f"выбрано {len(g)}"
+
+
 def filters_text(uid: int) -> str:
     f = get_filters(uid)
     nmin = f["nft_min"] or "—"
@@ -2702,6 +2720,7 @@ def filters_text(uid: int) -> str:
         f"🔗 Только с @юзернеймом: {'да' if f['need_username'] else 'нет'}\n"
         f"📦 Сколько NFT у продавца: от {nmin} до {nmax}\n"
         f"🖤 Только чёрные фоны: {'да' if f.get('black_only') else 'нет'}\n"
+        f"🎁 Подарки: {gifts_label(f, 5)}\n"
         f"🏷 Рейтинг (метка парсера): {' '.join(f['marks']) or 'любая'}\n"
         "\n"
         "Фильтры работают и в «Искать лоты», и в автоуведомлениях."
@@ -2714,6 +2733,7 @@ def kb_filters(uid: int) -> Kb:
         [sbtn(f"🖤 Только чёрные фоны: {'да' if f.get('black_only') else 'нет'}", "flt:black",
               style="success" if f.get("black_only") else "primary")],
         [sbtn(f"👑 Premium: {PREM_LABEL[f['premium']]}", "flt:prem", style="primary")],
+        [sbtn(f"🎁 Подарки: {gifts_label(f)}", "fg:l:1", style="primary")],
         [Btn(text=f"🔗 Только с @юзернеймом: {'да' if f['need_username'] else 'нет'}",
              callback_data="flt:user")],
         [Btn(text=f"📦 NFT от: {f['nft_min'] or '—'}", callback_data="flt:nmin"),
@@ -2858,6 +2878,7 @@ async def st_cfg_code(m: Message, state: FSMContext):
     f = dict(FILTER_DEFAULTS)
     f.update(data.get("filters", {}))
     f["marks"] = list(f.get("marks", []))
+    f["gifts"] = list(f.get("gifts") or [])
     if f != get_filters(uid):
         u["seen"] = []
     u["filters"] = f
@@ -3379,9 +3400,7 @@ GDB_NAMES = [
     "Zodiac Sign",
 ]
 GDB_PER_PAGE = 12
-GDB_RES_PER_PAGE = 7
 _icons = {"on": True}
-_gdb_cache: dict = {}     # message_id -> снимок результатов
 
 
 def gemoji_map() -> dict:
@@ -3456,105 +3475,6 @@ def gdb_pages() -> int:
     return (len(GDB_NAMES) + GDB_PER_PAGE - 1) // GDB_PER_PAGE
 
 
-def gdb_list_kb(page: int, icons: bool = True, names: list | None = None) -> Kb:
-    em = gemoji_map()
-    rows = [
-        [gbtn("🔎 Поиск по названию", "gdb:s", icons=False)],
-        [gbtn("🌐 ВСЯ БАЗА", "gdb:a", icons=False)],
-    ]
-    if names is None:
-        total = gdb_pages()
-        page = min(max(page, 1), total)
-        chunk = [(i, GDB_NAMES[i]) for i in range((page - 1) * GDB_PER_PAGE,
-                                                  min(page * GDB_PER_PAGE, len(GDB_NAMES)))]
-    else:
-        chunk = [(GDB_NAMES.index(n), n) for n in names[:GDB_PER_PAGE]]
-    for k in range(0, len(chunk), 2):
-        rows.append([gbtn(n, f"gdb:o:{i}", em.get(n.lower()), icons=icons) for i, n in chunk[k:k + 2]])
-    if names is None:
-        prev_p = page - 1 if page > 1 else total
-        next_p = page + 1 if page < total else 1
-        rows.append([
-            gbtn("◀️", f"gdb:l:{prev_p}", icons=False),
-            gbtn(f"{page} / {total}", "gdb:noop", icons=False),
-            gbtn("▶️", f"gdb:l:{next_p}", icons=False),
-        ])
-    rows.append([gbtn("⬅️ Админ-панель", "adm", icons=False)])
-    return Kb(inline_keyboard=rows)
-
-
-def gdb_fetch(name: str | None) -> list:
-    """Строки sellers по подарку (name=None — вся база). -> [(username, 'Name #123')]"""
-    srcs = [f"bot:@{x}" for x in all_sources()]
-    sql, args = "SELECT username,nft FROM sellers WHERE username!=''", []
-    if srcs:
-        sql += f" AND LOWER(source_url) IN ({','.join('?' * len(srcs))})"
-        args += srcs
-    if name:
-        sql += " AND LOWER(nft) LIKE ?"
-        args.append(name.lower() + " #%")
-    sql += " ORDER BY id DESC"
-    with _conn() as c:
-        raw = c.execute(sql, args).fetchall()
-    out, dup = [], set()
-    for user, nft in raw:
-        mm = re.match(r"\s*(.*?#\d+)", nft or "")
-        label = mm.group(1).strip() if mm else (nft or "").strip()
-        key = (user.lower(), label.lower())
-        if key in dup:
-            continue
-        dup.add(key)
-        out.append((user, label))
-    return out
-
-
-def gdb_snapshot(k: str, name: str | None) -> dict:
-    seen = set(db.get("gdb_seen", []))
-    rows = gdb_fetch(name)
-    fresh = [r for r in rows if r[0].lower() not in seen]
-    return {"k": k, "name": name, "rows": fresh, "hidden": len(rows) - len(fresh)}
-
-
-def gdb_text(snap: dict, page: int) -> tuple[str, int]:
-    rows = snap["rows"]
-    total = max(1, (len(rows) + GDB_RES_PER_PAGE - 1) // GDB_RES_PER_PAGE)
-    page = min(max(page, 1), total)
-    start = (page - 1) * GDB_RES_PER_PAGE
-    lines = []
-    for n, (user, label) in enumerate(rows[start:start + GDB_RES_PER_PAGE], start + 1):
-        slug = slug_from_nft(label)
-        t = f'<a href="https://t.me/nft/{slug}">[T]</a>' if slug else "[T]"
-        lines.append(
-            f'{n}. {t} <a href="https://t.me/{html.escape(user)}">@{html.escape(user)}</a>'
-            f" - {html.escape(label)}"
-        )
-    text = f"✅ <b>Результаты ({len(rows)})</b>\n<i>Страница {page} из {total}</i>\n\n"
-    text += "\n".join(lines) if lines else "Ничего не найдено."
-    text += f"\n\n🙈 Скрыто ранее просмотренных: {snap['hidden']}"
-    # показанные ники больше не покажутся в новых поисках
-    seen = db.setdefault("gdb_seen", [])
-    have = set(seen)
-    for user, _ in rows[start:start + GDB_RES_PER_PAGE]:
-        if user.lower() not in have:
-            seen.append(user.lower())
-    save_db()
-    return text, page
-
-
-def gdb_res_kb(snap: dict, page: int) -> Kb:
-    total = max(1, (len(snap["rows"]) + GDB_RES_PER_PAGE - 1) // GDB_RES_PER_PAGE)
-    k = snap["k"]
-    prev_p = page - 1 if page > 1 else total
-    next_p = page + 1 if page < total else 1
-    return Kb(inline_keyboard=[
-        [gbtn("◀️", f"gdb:r:{k}:{prev_p}", icons=False),
-         gbtn(f"{page}/{total}", "gdb:noop", icons=False),
-         gbtn("▶️", f"gdb:r:{k}:{next_p}", icons=False)],
-        [gbtn("🙈 Сбросить просмотренные", f"gdb:rs:{k}", icons=False)],
-        [gbtn("🏠 В меню", "menu:new", style="success", icons=False)],
-    ])
-
-
 async def gdb_send(c: CallbackQuery, text: str, build, new: bool = False):
     """Отправка/правка с иконками; если Telegram их не принял — повтор без иконок."""
     variants = (True, False) if _icons["on"] else (False,)
@@ -3586,29 +3506,77 @@ async def gdb_send(c: CallbackQuery, text: str, build, new: bool = False):
             raise
 
 
-async def gdb_open(c: CallbackQuery, k: str, name: str | None):
-    snap = gdb_snapshot(k, name)
-    text, page = gdb_text(snap, 1)
-    msg = await c.message.answer(text, reply_markup=gdb_res_kb(snap, page))
-    _gdb_cache[msg.message_id] = snap
-    for old in list(_gdb_cache)[:-40]:
-        _gdb_cache.pop(old, None)
+GFT_PER_PAGE = 12
+_gq: dict = {}     # uid -> текущий поисковый запрос в списке подарков
 
 
-def gdb_name_of(k: str) -> str | None:
-    if k == "a":
-        return None
-    if k.isdigit() and int(k) < len(GDB_NAMES):
-        return GDB_NAMES[int(k)]
-    return ""
+def gft_names(query: str | None) -> list | None:
+    return None if not query else [n for n in GDB_NAMES if query in n.lower()]
 
 
-LIST_TEXT = "Шаг 1: Выберите базу данных."
+def gft_text(uid: int, names: list | None = None) -> str:
+    f = get_filters(uid)
+    n = len(f["gifts"])
+    head = "🎁 <b>Какие подарки искать</b>\n"
+    head += f"Выбрано: {n}" if n else "Ничего не выбрано — ищу <b>все</b> подарки"
+    head += "\n<i>Нажимай на подарки, чтобы включить или выключить.</i>"
+    if names is not None:
+        head += f"\n\n🔎 Найдено: {len(names)}" + (f" (показаны первые {GFT_PER_PAGE})"
+                                                    if len(names) > GFT_PER_PAGE else "")
+    return head
 
 
-@dp.callback_query(F.data.startswith("gdb:"))
-async def cb_gdb(c: CallbackQuery, state: FSMContext):
-    if not admin_only(c):
+def gft_kb(uid: int, page: int, icons: bool = True, names: list | None = None) -> Kb:
+    sel = {g.lower() for g in get_filters(uid)["gifts"]}
+    em = gemoji_map()
+    rows = [[gbtn("🔎 Поиск по названию", "fg:s", icons=False)]]
+    if sel:
+        rows.append([gbtn("🌐 Искать все подарки (сбросить выбор)", "fg:all", icons=False)])
+    if names is None:
+        total = max(1, (len(GDB_NAMES) + GFT_PER_PAGE - 1) // GFT_PER_PAGE)
+        page = min(max(page, 1), total)
+        idxs = list(range((page - 1) * GFT_PER_PAGE, min(page * GFT_PER_PAGE, len(GDB_NAMES))))
+        ctx = str(page)
+    else:
+        idxs = [GDB_NAMES.index(n) for n in names[:GFT_PER_PAGE]]
+        ctx = "s"
+    for k in range(0, len(idxs), 2):
+        rows.append([
+            gbtn(f"{'✅' if GDB_NAMES[i].lower() in sel else '⬜'} {GDB_NAMES[i]}",
+                 f"fg:t:{i}:{ctx}", em.get(GDB_NAMES[i].lower()), icons=icons)
+            for i in idxs[k:k + 2]
+        ])
+    if names is None:
+        prev_p = page - 1 if page > 1 else total
+        next_p = page + 1 if page < total else 1
+        rows.append([
+            gbtn("◀️", f"fg:l:{prev_p}", icons=False),
+            gbtn(f"{page} / {total}", "fg:noop", icons=False),
+            gbtn("▶️", f"fg:l:{next_p}", icons=False),
+        ])
+    else:
+        rows.append([gbtn("📋 Весь список", "fg:l:1", icons=False)])
+    rows.append([gbtn("⬅️ К фильтрам", "flt", icons=False)])
+    return Kb(inline_keyboard=rows)
+
+
+def gft_save(uid: int, f: dict) -> None:
+    if f != get_filters(uid):
+        get_user(uid)["seen"] = []   # новые фильтры — ищем по всей таблице заново
+    get_user(uid)["filters"] = f
+    save_db()
+
+
+async def gft_render(c: CallbackQuery, page: int, query: str | None = None):
+    uid = c.from_user.id
+    names = gft_names(query)
+    await gdb_send(c, gft_text(uid, names), lambda ic: gft_kb(uid, page, ic, names))
+
+
+@dp.callback_query(F.data.startswith("fg:"))
+async def cb_gft(c: CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    if not _access(c):
         return await c.answer("Нет доступа", show_alert=True)
     p = c.data.split(":")
     act = p[1]
@@ -3616,70 +3584,52 @@ async def cb_gdb(c: CallbackQuery, state: FSMContext):
         return await c.answer()
     await c.answer()
     if act == "l":
-        page = int(p[2])
-        return await gdb_send(c, LIST_TEXT, lambda ic: gdb_list_kb(page, ic))
-    if act == "a":
-        return await gdb_open(c, "a", None)
-    if act == "o":
-        name = gdb_name_of(p[2])
-        return await gdb_open(c, p[2], name)
+        _gq.pop(uid, None)
+        await state.clear()
+        return await gft_render(c, int(p[2]))
     if act == "s":
-        await state.set_state(AdminSt.gname)
-        return await c.message.answer("🔎 Введи название подарка (можно часть, например <code>bunny</code>):")
-    if act == "r":
-        k, page = p[2], int(p[3])
-        snap = _gdb_cache.get(c.message.message_id)
-        if not snap:
-            name = gdb_name_of(k)
-            if name == "":
-                return await c.message.answer("Список устарел — повтори поиск через 🔎.")
-            snap = gdb_snapshot(k, name)
-            _gdb_cache[c.message.message_id] = snap
-        text, page = gdb_text(snap, page)
-        try:
-            await c.message.edit_text(text, reply_markup=gdb_res_kb(snap, page))
-        except TelegramBadRequest:
-            pass
-        return
-    if act == "rs":
-        db["gdb_seen"] = []
-        save_db()
-        k = p[2]
-        name = gdb_name_of(k)
-        if name == "":
-            name = (_gdb_cache.get(c.message.message_id) or {}).get("name")
-        snap = gdb_snapshot(k, name)
-        _gdb_cache[c.message.message_id] = snap
-        text, page = gdb_text(snap, 1)
-        try:
-            await c.message.edit_text(text, reply_markup=gdb_res_kb(snap, page))
-        except TelegramBadRequest:
-            pass
+        await state.set_state(UserSt.gsearch)
+        return await c.message.answer(
+            "🔎 Введи название подарка (можно часть, например <code>bunny</code>):",
+            reply_markup=Kb(inline_keyboard=[[Btn(text="⬅️ К подаркам", callback_data="fg:l:1")]]))
+    f = get_filters(uid)
+    if act == "all":
+        f["gifts"] = []
+        gft_save(uid, f)
+        _gq.pop(uid, None)
+        return await gft_render(c, 1)
+    if act == "t" and len(p) == 4 and p[2].isdigit() and int(p[2]) < len(GDB_NAMES):
+        name = GDB_NAMES[int(p[2])]
+        have = {g.lower(): g for g in f["gifts"]}
+        if name.lower() in have:
+            f["gifts"].remove(have[name.lower()])
+        else:
+            f["gifts"].append(name)
+        gft_save(uid, f)
+        if p[3] == "s" and _gq.get(uid):
+            return await gft_render(c, 1, _gq[uid])
+        return await gft_render(c, int(p[3]) if p[3].isdigit() else 1)
 
 
-@dp.message(AdminSt.gname)
-async def st_gdb_search(m: Message, state: FSMContext):
-    if m.from_user.id not in ADMIN_IDS:
-        return
+@dp.message(UserSt.gsearch)
+async def st_gft_search(m: Message, state: FSMContext):
+    uid = m.from_user.id
+    if not has_access(uid):
+        await state.clear()
+        return await send_menu(m, uid)
     q = (m.text or "").strip().lower()
     await state.clear()
     if not q:
         return await m.answer("Пустой запрос.")
-    hits = [n for n in GDB_NAMES if q in n.lower()]
-    if len(hits) == 1:
-        snap = gdb_snapshot(str(GDB_NAMES.index(hits[0])), hits[0])
-        text, page = gdb_text(snap, 1)
-        msg = await m.answer(text, reply_markup=gdb_res_kb(snap, page))
-        _gdb_cache[msg.message_id] = snap
-        return
-    if not hits:
-        return await m.answer(f"Подарок «{html.escape(q)}» не найден.",
-                              reply_markup=gdb_list_kb(1, False, names=[]))
-    kb = gdb_list_kb(1, _icons["on"], names=hits)
+    names = gft_names(q)
+    back = Kb(inline_keyboard=[[Btn(text="📋 Весь список", callback_data="fg:l:1")]])
+    if not names:
+        return await m.answer(f"Подарок «{html.escape(q)}» не найден.", reply_markup=back)
+    _gq[uid] = q
     try:
-        await m.answer(f"Найдено: {len(hits)}", reply_markup=kb)
+        await m.answer(gft_text(uid, names), reply_markup=gft_kb(uid, 1, _icons["on"], names))
     except TelegramBadRequest:
-        await m.answer(f"Найдено: {len(hits)}", reply_markup=gdb_list_kb(1, False, names=hits))
+        await m.answer(gft_text(uid, names), reply_markup=gft_kb(uid, 1, False, names))
 
 
 @dp.message(Command("gemoji"))
