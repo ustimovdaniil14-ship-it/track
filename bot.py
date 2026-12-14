@@ -25,6 +25,7 @@ import sqlite3
 import string
 import sys
 import time
+from urllib.parse import quote
 
 import aiohttp
 
@@ -46,6 +47,8 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
     BufferedInputFile,
+    LabeledPrice,
+    PreCheckoutQuery,
 )
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, SessionPasswordNeededError
@@ -69,6 +72,15 @@ API_HASH = os.getenv("API_HASH") or "b8107b593202ee1dae7ab82a518a4a1c"
 
 ADMIN_ID = int(os.getenv("ADMIN_ID") or 9159992390)
 OWNER_USERNAME = "Wolycaiq"
+
+# ---- тарифы: ключ -> (название, дней (0 = навсегда), звёзды, GRAM) ----
+TARIFFS = {
+    "day": ("На день", 1, 20, "0.5"),
+    "week": ("На неделю", 7, 150, "5"),
+    "month": ("На месяц", 30, 400, "10"),
+    "forever": ("Навсегда", 0, 950, "25"),
+}
+GRAM_WALLET = "UQAAbD75Xw3bblr-dbQUK7Z4xka1j6rfrD4_xrHb9x6hXY0a"
 
 # Названия фонов (backdrop), считающиеся чёрными/монохромными (в нижнем регистре)
 BACKDROPS = {"black", "onyx black"}
@@ -484,6 +496,7 @@ def kb_main(uid: int) -> Kb:
             rows.append([sbtn(f"{mark} {label}", f"g:{key}", style="success" if key in gon else None)])
     rows.append([sbtn("🎛 Фильтры по людям", "flt", style="primary")])
     rows.append([sbtn("📥 Ввести конфиг от друга", "cfg:import", style="primary")])
+    rows.append([sbtn("💳 Купить / продлить", "buy", style="success")])
     rows.append([
         sbtn("👤 Подписка", "me", style="primary"),
         sbtn("🎟 Промокод", "promo", style="success"),
@@ -805,17 +818,111 @@ async def cb_back(c: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "buy")
 async def cb_buy(c: CallbackQuery):
-    kb = Kb(inline_keyboard=[
-        [Btn(text="✍️ Написать владельцу", url=f"https://t.me/{OWNER_USERNAME}")],
+    await show(c, "💳 <b>Покупка подписки</b>\nЧем будешь платить?", Kb(inline_keyboard=[
+        [sbtn("⭐ Звёздами", "pay:stars", style="success")],
+        [sbtn("💎 Грамами (TON)", "pay:gram", style="primary")],
         [Btn(text="🎟 У меня есть промокод", callback_data="promo")],
         [Btn(text="⬅️ Назад", callback_data="back")],
-    ])
-    await show(
-        c,
-        f"💳 <b>Покупка подписки</b>\nНапиши владельцу: @{OWNER_USERNAME}",
-        kb,
-    )
+    ]))
     await c.answer()
+
+
+@dp.callback_query(F.data.in_({"pay:stars", "pay:gram"}))
+async def cb_pay_method(c: CallbackQuery):
+    method = c.data.split(":")[1]
+    rows = []
+    for key, (name, _, stars, gram) in TARIFFS.items():
+        price = f"{stars} ⭐" if method == "stars" else f"{gram.replace('.', ',')} GRAM"
+        rows.append([sbtn(f"{name} — {price}", f"tar:{method}:{key}", style="primary")])
+    rows.append([Btn(text="⬅️ Назад", callback_data="buy")])
+    await show(c, "Выбери срок:", Kb(inline_keyboard=rows))
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("tar:"))
+async def cb_tariff(c: CallbackQuery):
+    _, method, key = c.data.split(":")
+    if key not in TARIFFS:
+        return await c.answer()
+    name, _, stars, gram = TARIFFS[key]
+    uid = c.from_user.id
+    get_user(uid, c.from_user)
+    save_db()
+    await c.answer()
+    if method == "stars":
+        invoice = await bot.send_invoice(
+            chat_id=uid,
+            title=f"Подписка: {name.lower()}",
+            description="Доступ к трекеру подарков",
+            payload=f"sub:{key}",
+            currency="XTR",           # XTR = Telegram Stars
+            provider_token="",
+            prices=[LabeledPrice(label=name, amount=stars)],
+        )
+        track(uid, invoice)
+        return
+
+    amount = gram.replace(".", ",")
+    tag = f"@{c.from_user.username}" if c.from_user.username else str(uid)
+    text = (
+        f"💎 <b>Оплатить грам — {name.lower()}</b>\n\n"
+        f"Адрес (нажми, чтобы скопировать):\n<code>{GRAM_WALLET}</code>\n"
+        "Tonkeeper, сеть TON\n\n"
+        f"Отправьте ровно: <b>{amount} GRAM</b>\n"
+        "Комиссия сети списывается сверху, поэтому оставьте на балансе "
+        "запас около 0,05 GRAM.\n\n"
+        "Отправьте ровно столько и в комментарии вставьте свой юзернейм:\n"
+        f"<code>{tag}</code>\n"
+        "После оплаты напишите владельцу."
+    )
+    note = quote(f"Оплатил подписку {name.lower()}: {amount} GRAM. Мой ID: {uid}")
+    rows = []
+    try:
+        from aiogram.types import CopyTextButton
+        rows.append([Btn(text="📋 Скопировать адрес", copy_text=CopyTextButton(text=GRAM_WALLET))])
+    except ImportError:
+        pass  # старый aiogram: адрес всё равно копируется нажатием
+    rows.append([sbtn("✍️ Написать владельцу",
+                      url=f"https://t.me/{OWNER_USERNAME}?text={note}", style="success")])
+    rows.append([Btn(text="⬅️ Назад", callback_data="pay:gram")])
+    await show(c, text, Kb(inline_keyboard=rows))
+
+
+@dp.pre_checkout_query()
+async def pre_checkout(q: PreCheckoutQuery):
+    key = q.invoice_payload.removeprefix("sub:")
+    ok = (key in TARIFFS and q.currency == "XTR" and q.total_amount == TARIFFS[key][2])
+    await q.answer(ok=ok, error_message=None if ok else "Счёт устарел, создай новый.")
+
+
+# должен стоять выше обработчиков состояний
+@dp.message(F.successful_payment)
+async def paid(m: Message, state: FSMContext):
+    pay = m.successful_payment
+    uid = m.from_user.id
+    key = pay.invoice_payload.removeprefix("sub:")
+    done = db.setdefault("payments", {})
+    if key not in TARIFFS or pay.telegram_payment_charge_id in done:
+        return
+    await state.clear()
+    get_user(uid, m.from_user)
+    done[pay.telegram_payment_charge_id] = {
+        "uid": uid, "tariff": key, "stars": pay.total_amount, "ts": int(time.time())}
+    grant(uid, TARIFFS[key][1])   # grant сохраняет базу
+    await m.answer(f"✅ Оплата прошла! Доступ: {fmt_expiry(uid)}")
+    await send_menu(m, uid)
+    await send_panel(m, uid)
+    try:
+        await bot.send_message(
+            ADMIN_ID, f"💰 Оплата {pay.total_amount} ⭐ ({TARIFFS[key][0].lower()}) "
+                      f"от <code>{uid}</code>")
+    except Exception:
+        pass
+
+
+@dp.message(Command("paysupport"))
+async def cmd_paysupport(m: Message):
+    await m.answer(f"По вопросам оплаты напиши @{OWNER_USERNAME}")
 
 
 @dp.callback_query(F.data == "apply")
