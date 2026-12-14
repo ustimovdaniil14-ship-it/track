@@ -46,8 +46,8 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
-    BufferedInputFile,
     LabeledPrice,
+    LinkPreviewOptions,
     PreCheckoutQuery,
 )
 from telethon import TelegramClient, events
@@ -1324,10 +1324,6 @@ async def enrich(lot: dict):
             lot["seller"] = f"@{names[0]}"
 
 
-img_cache: dict = {}
-OG_RE = re.compile(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', re.I)
-
-
 def slug_from_nft(nft: str) -> str | None:
     """«Snoop Dogg #217621 🟩» -> «SnoopDogg-217621» (так выглядит ссылка t.me/nft/...)."""
     nft = (nft or "").strip()
@@ -1339,55 +1335,6 @@ def slug_from_nft(nft: str) -> str | None:
     if re.fullmatch(r"[A-Za-z0-9_]+-\d+", nft):
         return nft
     return None
-
-
-async def _download_image(sess, url: str):
-    async with sess.get(url) as r:
-        if r.status != 200:
-            return None
-        data = await r.read()
-        ctype = r.headers.get("Content-Type", "")
-        if ctype.startswith("image/") and 1000 < len(data) < 9_000_000:
-            return data
-    return None
-
-
-async def nft_image(slug: str):
-    """Картинка NFT: сначала превью со страницы t.me/nft/<slug>, затем Fragment."""
-    if not slug:
-        return None
-    if slug in img_cache:
-        return img_cache[slug]
-    data = None
-    try:
-        timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(
-            timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}
-        ) as sess:
-            try:
-                async with sess.get(f"https://t.me/nft/{slug}") as r:
-                    if r.status == 200:
-                        m = OG_RE.search(await r.text())
-                        if m:
-                            data = await _download_image(sess, html.unescape(m.group(1)))
-            except Exception:
-                logging.warning("nft og:image failed for %s", slug)
-            if not data:
-                for suffix in ("large.jpg", "medium.jpg"):
-                    try:
-                        data = await _download_image(
-                            sess, f"https://nft.fragment.com/gift/{slug.lower()}.{suffix}")
-                    except Exception:
-                        data = None
-                    if data:
-                        break
-    except Exception:
-        logging.exception("nft image failed")
-    if data:
-        if len(img_cache) > 300:
-            img_cache.clear()
-        img_cache[slug] = data
-    return data
 
 
 bd_cache: dict = {}
@@ -1447,18 +1394,18 @@ async def nft_backdrop(slug: str):
 
 
 async def send_lot(chat_id: int, text: str, markup, slug: str | None = None):
-    """Шлёт лот с картинкой NFT (если удалось достать), иначе просто текстом."""
-    if slug:
-        img = await nft_image(slug)
-        if img:
-            try:
-                photo = BufferedInputFile(img, filename="nft.jpg")
-                if len(text) <= 1024:
-                    return await bot.send_photo(chat_id, photo, caption=text, reply_markup=markup)
-                await bot.send_photo(chat_id, photo)
-            except Exception as e:
-                logging.warning("send_photo failed %s: %s", chat_id, e)
-    return await bot.send_message(chat_id, text, reply_markup=markup)
+    """Шлёт лот обычным сообщением: картинка NFT берётся из превью ссылки t.me/nft."""
+    if not slug:
+        return await bot.send_message(chat_id, text, reply_markup=markup)
+    url = f"https://t.me/nft/{slug}"
+    if url not in text:
+        text = f'{text.rstrip()}\n<a href="{url}">Открыть подарок</a>'
+    return await bot.send_message(
+        chat_id, text, reply_markup=markup,
+        link_preview_options=LinkPreviewOptions(
+            url=url, prefer_large_media=True, show_above_text=True),
+        disable_web_page_preview=None,
+    )
 
 
 def lot_kb(lot: dict, extra=None) -> Kb:
@@ -1947,7 +1894,7 @@ async def pipeline_loop():
                     targets += [int(x) for x in list(db["users"]) if int(x) != ADMIN_ID]
                 links = seller_links(await asyncio.to_thread(search_rows))
                 for uid in targets:
-                    if not has_access(uid) or not is_tracking(uid):
+                    if uid in searching or not has_access(uid) or not is_tracking(uid):
                         continue
                     seen_list = get_user(uid).setdefault("seen", [])
                     ids = seller_ids(user, addr, links)
@@ -2312,6 +2259,48 @@ def seller_ids(user, addr, links: dict) -> set:
 
 
 searching: set = set()   # у кого поиск уже идёт (защита от двойного нажатия)
+CRAWL_COOLDOWN = 300     # не чаще раза в 5 минут листаем парсер по запросу из поиска
+_last_crawl = {"ts": 0.0}
+
+
+async def fresh_from_parser() -> dict:
+    """Собирает свежие страницы из чата парсера. Если сбор уже идёт — ждёт его."""
+    if crawl_lock.locked():
+        async with crawl_lock:
+            return {}
+    if time.time() - _last_crawl["ts"] < CRAWL_COOLDOWN:
+        return {}
+    async with crawl_lock:
+        _last_crawl["ts"] = time.time()
+        try:
+            return await crawl_results()
+        except Exception as e:
+            logging.exception("crawl from search")
+            return {"error": f"{type(e).__name__}: {e}"[:300]}
+
+
+async def match_sellers(uid: int, f: dict, seen_set: set, budget: dict) -> list:
+    """До 15 ещё не показанных продавцов из таблицы парсера, прошедших фильтры."""
+    rows = await asyncio.to_thread(search_rows)
+    links = seller_links(rows)
+    shown, batch = [], set()
+    for user, addr, nft, price, src in rows:
+        if uid in stop_search:
+            break
+        ids = seller_ids(user, addr, links)
+        if not ids or ids & seen_set or ids & batch:
+            continue
+        ok, user = await seller_check(f, user, addr, nft, budget)
+        if not ok:
+            continue
+        ids |= seller_ids(user, addr, links)
+        if ids & seen_set or ids & batch:
+            continue
+        batch |= ids
+        shown.append((ids, user, addr, nft, src))
+        if len(shown) >= 15:
+            break
+    return shown
 
 
 async def search_parser(target: Message, uid: int):
@@ -2334,33 +2323,25 @@ async def _search_parser(target: Message, uid: int):
     u = get_user(uid)
     seen_list = u.setdefault("seen", [])
     seen_set = set(seen_list)
-    rows = await asyncio.to_thread(search_rows)
-    links = seller_links(rows)
     budget = {"n": PREM_LOOKUPS_PER_SEARCH, "bd": BD_LOOKUPS_PER_SEARCH}
-    shown, batch = [], set()
-    for user, addr, nft, price, src in rows:
-        if uid in stop_search:
-            break
-        ids = seller_ids(user, addr, links)
-        if not ids or ids & seen_set or ids & batch:
-            continue
-        ok, user = await seller_check(f, user, addr, nft, budget)
-        if not ok:
-            continue
-        ids |= seller_ids(user, addr, links)
-        if ids & seen_set or ids & batch:
-            continue
-        batch |= ids
-        shown.append((ids, user, addr, nft, src))
-        if len(shown) >= 15:
-            break
+    shown = await match_sellers(uid, f, seen_set, budget)
+    parser_error = ""
+    if not shown and not budget.get("skipped") and uid not in stop_search:
+        await status.edit_text("⏳ Смотрю в парсере свежие страницы, это может занять пару минут…",
+                               reply_markup=kb_stop())
+        task = asyncio.create_task(fresh_from_parser())
+        while not task.done() and uid not in stop_search:
+            await asyncio.wait({task}, timeout=1)
+        if task.done():   # при «Стоп» сбор спокойно доработает в фоне
+            parser_error = task.result().get("error", "")
+            shown = await match_sellers(uid, f, seen_set, budget)
     if uid in stop_search:
         stop_search.discard(uid)
         return await status.edit_text("⏹ Поиск остановлен.", reply_markup=with_menu())
     if not shown:
-        if active and f.get("black_only") and budget["bd"] <= 0:
-            txt = ("🖤 Проверил часть лотов — чёрных фонов пока не нашлось. "
-                   "Нажми «Обновить лоты», проверю следующие.")
+        if budget.get("skipped"):
+            txt = (f"Подходящих пока нет. Не успел проверить лотов: {len(budget['skipped'])} "
+                   "(лимит запросов Telegram). Нажми «Обновить лоты» чуть позже.")
         elif seen_set and not active:
             txt = "Новых продавцов пока нет — все, что нашёл парсер, ты уже видел."
         elif active:
@@ -2368,6 +2349,8 @@ async def _search_parser(target: Message, uid: int):
         else:
             txt = "Парсер пока ничего не нашёл."
         if uid == ADMIN_ID:
+            if parser_error:
+                txt += f"\n⚠️ Парсер: {html.escape(parser_error)}"
             txt += "\nПроверь источник: /sources, затем /pull."
         kb_rows = [[sbtn("🔄 Обновить лоты", "search", style="success")]]
         if seen_set:
@@ -2511,6 +2494,12 @@ async def is_premium(username: str):
     return val
 
 
+def _unchecked(budget, nft) -> None:
+    """Лот отложен: фильтр не смог его проверить (лимит или Telegram не ответил)."""
+    if budget is not None:
+        budget.setdefault("skipped", set()).add(nft)
+
+
 async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
     """Проходит ли продавец фильтры. Возвращает (ок, юзернейм — возможно, найденный по кошельку)."""
     user = (user or "").lstrip("@")
@@ -2524,13 +2513,17 @@ async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
             return False, user
         if slug not in bd_cache:
             if time.time() - bd_failed.get(slug, 0) < 600:
+                _unchecked(budget, nft)
                 return False, user
             if budget is not None and budget.get("bd", 0) <= 0:
+                _unchecked(budget, nft)
                 return False, user
             if budget is not None:
                 budget["bd"] = budget.get("bd", 0) - 1
             await asyncio.sleep(0.3)
         bd = await nft_backdrop(slug)
+        if not bd:
+            _unchecked(budget, nft)
         if not bd or bd.lower() not in BACKDROPS:
             return False, user
     if f["nft_min"] or f["nft_max"]:
@@ -2552,9 +2545,12 @@ async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
             return False, user
         if user.lower() not in prem_cache and budget is not None:
             if budget["n"] <= 0:
+                _unchecked(budget, nft)
                 return False, user
             budget["n"] -= 1
         val = await is_premium(user)
+        if val is None:
+            _unchecked(budget, nft)
         if val is None or (f["premium"] == "yes") != val:
             return False, user
     return True, user
@@ -2660,6 +2656,8 @@ async def cb_flt_action(c: CallbackQuery):
             f["marks"].append(m)
     elif act == "reset":
         f = dict(FILTER_DEFAULTS)
+    if f != get_filters(uid):
+        get_user(uid)["seen"] = []   # новые фильтры — ищем по всей таблице заново
     get_user(uid)["filters"] = f
     save_db()
     await show(c, filters_text(uid), kb_filters(uid))
@@ -2668,6 +2666,10 @@ async def cb_flt_action(c: CallbackQuery):
 
 def new_cfg_code() -> str:
     cfgs = db.setdefault("cfgs", {})
+    while True:
+        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+        if code not in cfgs:
+            return code
     while True:
         code = "".join(random.choices(CODE_ALPHABET, k=6))
         if code not in cfgs:
@@ -2723,6 +2725,8 @@ async def st_cfg_code(m: Message, state: FSMContext):
     f = dict(FILTER_DEFAULTS)
     f.update(data.get("filters", {}))
     f["marks"] = list(f.get("marks", []))
+    if f != get_filters(uid):
+        u["seen"] = []
     u["filters"] = f
     if data.get("ranges"):
         u["ranges"] = list(data["ranges"])
