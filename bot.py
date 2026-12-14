@@ -59,7 +59,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN") or "9141794253:AAGWHu_al8zzzYdkpJOJNhUANeKNen
 API_ID = int(os.getenv("API_ID") or 37507378)          # https://my.telegram.org
 API_HASH = os.getenv("API_HASH") or "b8107b593202ee1dae7ab82a518a4a1c"
 
-ADMIN_ID = 9159992390
+ADMIN_ID = int(os.getenv("ADMIN_ID") or 9159992390)
 OWNER_USERNAME = "Wolycaiq"
 
 # Названия фонов (backdrop), считающиеся чёрными/монохромными (в нижнем регистре)
