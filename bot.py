@@ -235,14 +235,6 @@ async def neon_sync_loop():
         except Exception as e:
             print("⚠️ Neon sync:", e)
 
-logging.basicConfig(level=logging.INFO)
-bot = Bot(
-    BOT_TOKEN,
-    default=DefaultBotProperties(
-        parse_mode=ParseMode.HTML, link_preview_is_disabled=True
-    ),
-)
-dp = Dispatcher()
 from telethon.sessions import StringSession
 
 # Подтягиваем файлы из Neon ДО создания клиента, чтобы взять сохранённый вход (session.string)
@@ -312,9 +304,11 @@ def has_access(uid: int) -> bool:
     return e is not None and (e == 0 or e > time.time())
 
 
-def grant(uid: int, days: int):
-    """days=0 — навсегда."""
+def grant(uid: int, days: int, plan: str | None = None):
+    """days=0 — навсегда. plan — подпись «Тип» в профиле."""
     u = get_user(uid)
+    if plan:
+        u["plan"] = plan
     if days == 0:
         u["expires"] = 0
     elif u.get("expires") != 0:
@@ -354,8 +348,21 @@ def redeem(uid: int, code: str) -> str:
     if len(p["used_by"]) >= p["uses"]:
         return "❌ Промокод закончился."
     p["used_by"].append(str(uid))
-    grant(uid, p["days"])
+    grant(uid, p["days"], f"promo:{code}")
     return f"✅ Промокод активирован! Доступ: {fmt_expiry(uid)}"
+
+
+from datetime import datetime, timezone, timedelta
+
+MSK = timezone(timedelta(hours=3))
+CHANNEL_URL = ""        # ссылка на твой канал для кнопки «Канал» (пусто — кнопка скрыта)
+REF_BONUS_DAYS = 1      # сколько дней доступа получает пригласивший (0 — без бонуса)
+PROMO_RE = re.compile(r"^[A-Za-z0-9_/\-]{3,32}$")
+_me = {"username": ""}
+
+
+def fmt_msk(ts: float) -> str:
+    return datetime.fromtimestamp(ts, MSK).strftime("%d.%m.%Y %H:%M МСК")
 
 
 # ---------------- клавиатуры ----------------
@@ -384,7 +391,8 @@ def rbtn(text: str, style: str | None = None):
     return KeyboardButton(text=text)
 
 
-MENU_BTN = sbtn("🏠 Меню", "menu:new", style="primary")
+MENU_BTN = sbtn("🏠 В меню", "menu:new", style="primary")
+BACK_MENU = sbtn("🏠 В меню", "back", style="primary")   # правит текущее сообщение
 
 
 # ---- удаление лишних сообщений ----
@@ -484,34 +492,26 @@ def with_menu(kb: Kb | None = None) -> Kb:
 
 def kb_guest() -> Kb:
     return Kb(inline_keyboard=[
-        [sbtn("💳 Купить подписку", "buy", style="success")],
+        [sbtn("💎 Подписка", "buy", style="primary")],
+        [sbtn("⭐ Промокод", "promo", style="primary")],
         [sbtn("📨 Кинуть заявку в трекер", "apply", style="primary")],
     ])
 
 
 def kb_main(uid: int) -> Kb:
-    on = get_user(uid)["ranges"]
-    if is_tracking(uid):
-        trk = sbtn("⏹ Остановить трекер", "trk:toggle", style="danger")
-    else:
-        trk = sbtn("▶️ Запустить трекер", "trk:toggle", style="success")
-    rows = [[sbtn("🔎 Искать лоты", "search", style="success")],
-            [sbtn("🔄 Обновить лоты", "search", style="primary")], [trk]]
-    if not ONLY_PARSER:
-        rows.append([sbtn("🎲 Случайные NFT с маркета", "rnd", style="primary")])
-        gon = user_gifts(uid)
-        for key, (label, _) in GIFTS.items():
-            mark = "✅" if key in gon else "⬜"
-            rows.append([sbtn(f"{mark} {label}", f"g:{key}", style="success" if key in gon else None)])
-    rows.append([sbtn("🎛 Фильтры по людям", "flt", style="primary")])
-    rows.append([sbtn("📥 Ввести конфиг от друга", "cfg:import", style="primary")])
-    rows.append([sbtn("💳 Купить / продлить", "buy", style="success")])
-    rows.append([
-        sbtn("👤 Подписка", "me", style="primary"),
-        sbtn("🎟 Промокод", "promo", style="success"),
-    ])
+    rows = [
+        [sbtn("👤 Мой профиль", "me", style="primary")],
+        [sbtn("💎 Подписка", "buy", style="primary")],
+        [sbtn("👥 Пригласить друга", "ref", style="success")],
+        [sbtn("✨ Услуги", "svc", style="primary")],
+        [sbtn("❓ Мои Лоты", "lots", style="primary")],
+        [sbtn("⭐ Промокод", "promo", style="primary")],
+    ]
+    if CHANNEL_URL:
+        rows.append([sbtn("📣 Канал", url=CHANNEL_URL, style="primary")])
+    rows.append([sbtn("⚙️ Настройки", "set", style="primary")])
     if uid in ADMIN_IDS:
-        rows.append([sbtn("⚙️ Админ-панель", "adm", style="danger")])
+        rows.append([sbtn("🛠 Админ-панель", "adm", style="danger")])
     return Kb(inline_keyboard=rows)
 
 
@@ -554,6 +554,24 @@ if ONLY_PARSER:
 GUEST_TEXT = "🖤 <b>Трекер подарков</b>\nДоступ к трекеру — по подписке или по заявке."
 
 
+def welcome_text(uid: int) -> str:
+    name = html.escape(get_user(uid).get("name") or "друг")
+    return (
+        f"🏢 <b>Добро пожаловать, {name}!</b>\n\n"
+        "<blockquote>🎁 Этот бот трекает ресейл NFT-подарков и присылает "
+        "горячие лоты первым подписчикам.</blockquote>\n\n"
+        "Выбери нужный раздел ниже ↓"
+    )
+
+
+def main_text(uid: int) -> str:
+    return welcome_text(uid)
+
+
+def guest_text(uid: int) -> str:
+    return welcome_text(uid) + "\n\n🔒 Доступ — по подписке, промокоду или заявке."
+
+
 async def show(c: CallbackQuery, text: str, markup: Kb | None = None):
     try:
         await c.message.edit_text(text, reply_markup=markup)
@@ -563,9 +581,9 @@ async def show(c: CallbackQuery, text: str, markup: Kb | None = None):
 
 async def send_menu(m: Message, uid: int):
     if has_access(uid):
-        msg = await m.answer(MAIN_TEXT, reply_markup=kb_main(uid))
+        msg = await m.answer(main_text(uid), reply_markup=kb_main(uid))
     else:
-        msg = await m.answer(GUEST_TEXT, reply_markup=kb_guest())
+        msg = await m.answer(guest_text(uid), reply_markup=kb_guest())
     await replace_msg(uid, "menu", msg)
 
 
@@ -573,6 +591,7 @@ async def send_menu(m: Message, uid: int):
 class UserSt(StatesGroup):
     promo = State()
     cfgcode = State()
+    template = State()
 
 
 class AdminSt(StatesGroup):
@@ -682,10 +701,27 @@ async def login_input(m: Message):
 @dp.message(CommandStart())
 async def cmd_start(m: Message, state: FSMContext):
     await state.clear()
-    get_user(m.from_user.id, m.from_user)
+    uid = m.from_user.id
+    is_new = str(uid) not in db["users"]
+    get_user(uid, m.from_user)
+    parts = (m.text or "").split(maxsplit=1)
+    if is_new and len(parts) > 1 and parts[1].startswith("ref_"):
+        ref = parts[1][4:]
+        if ref.isdigit() and int(ref) != uid and ref in db["users"]:
+            get_user(uid)["ref_by"] = int(ref)
+            inv = get_user(int(ref))
+            inv["invited"] = inv.get("invited", 0) + 1
+            if REF_BONUS_DAYS:
+                grant(int(ref), REF_BONUS_DAYS)
+            try:
+                await bot.send_message(
+                    int(ref), "👥 По твоей ссылке пришёл новый человек!"
+                    + (f"\n🎁 +{REF_BONUS_DAYS} дн. доступа: {fmt_expiry(int(ref))}" if REF_BONUS_DAYS else ""))
+            except Exception:
+                pass
     save_db()
-    await send_menu(m, m.from_user.id)
-    await send_panel(m, m.from_user.id)
+    await send_menu(m, uid)
+    await send_panel(m, uid)
 
 
 # ---- кнопки внизу экрана и управление трекером ----
@@ -799,7 +835,7 @@ async def cmd_grant(m: Message):
         uid, days = int(parts[1]), int(parts[2])
     except (IndexError, ValueError):
         return await m.answer("Использование: /grant ID ДНИ  (0 = навсегда)")
-    grant(uid, days)
+    grant(uid, days, "выдан админом")
     await m.answer(f"✅ {uid}: {fmt_expiry(uid)}")
     try:
         await bot.send_message(uid, f"✅ Тебе выдан доступ: {fmt_expiry(uid)}\nЖми /start")
@@ -826,9 +862,9 @@ async def cb_back(c: CallbackQuery, state: FSMContext):
     await state.clear()
     uid = c.from_user.id
     if has_access(uid):
-        await show(c, MAIN_TEXT, kb_main(uid))
+        await show(c, main_text(uid), kb_main(uid))
     else:
-        await show(c, GUEST_TEXT, kb_guest())
+        await show(c, guest_text(uid), kb_guest())
     await c.answer()
 
 
@@ -924,7 +960,7 @@ async def paid(m: Message, state: FSMContext):
     get_user(uid, m.from_user)
     done[pay.telegram_payment_charge_id] = {
         "uid": uid, "tariff": key, "stars": pay.total_amount, "ts": int(time.time())}
-    grant(uid, TARIFFS[key][1])   # grant сохраняет базу
+    grant(uid, TARIFFS[key][1], f"оплата: {TARIFFS[key][0].lower()}")   # grant сохраняет базу
     await m.answer(f"✅ Оплата прошла! Доступ: {fmt_expiry(uid)}")
     await send_menu(m, uid)
     await send_panel(m, uid)
@@ -973,24 +1009,60 @@ def request_text(uid: int) -> str:
     )
 
 
+def profile_text(uid: int) -> str:
+    u = get_user(uid)
+    uname = f"@{html.escape(u['username'])}" if u.get("username") else "—"
+    if uid in ADMIN_IDS:
+        typ, exp = "админ", "никогда"
+    else:
+        typ = html.escape(u.get("plan") or "—")
+        e = u.get("expires")
+        exp = "никогда" if e == 0 else (fmt_msk(e) if e else "—")
+    status = "🟢 Активна" if has_access(uid) else "🔴 Нет доступа"
+    return (
+        "👤 <b>Мой профиль</b>\n\n"
+        f"<blockquote>🪪 ID: {uid}\n👤 Ник: {uname}</blockquote>\n\n"
+        f"<blockquote>💎 Статус: {status}\n⭐ Тип: {typ}\n"
+        f"📅 Истекает: 🕐 {exp}\n👑 VIP: {'да' if u.get('vip') else 'нет'}</blockquote>\n\n"
+        f"<blockquote>📈 Забрано лотов: {u.get('lots_n', 0)}</blockquote>"
+    )
+
+
 @dp.callback_query(F.data == "me")
-async def cb_me(c: CallbackQuery):
-    await c.answer(f"Доступ: {fmt_expiry(c.from_user.id)}", show_alert=True)
+async def cb_me(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    uid = c.from_user.id
+    get_user(uid, c.from_user)
+    await show(c, profile_text(uid), Kb(inline_keyboard=[
+        [sbtn("💎 Оформить подписку", "buy", style="primary")],
+        [BACK_MENU],
+    ]))
+    await c.answer()
 
 
 @dp.callback_query(F.data == "promo")
 async def cb_promo(c: CallbackQuery, state: FSMContext):
     await state.set_state(UserSt.promo)
-    await c.message.answer("🎟 Отправь промокод сообщением:")
+    await show(c, "⭐ <b>Введи промокод</b>\n\n<blockquote>Латиница, цифры и - / _ (3..32 символа).\n"
+                  "Просто отправь его сообщением.</blockquote>", Kb(inline_keyboard=[[BACK_MENU]]))
     await c.answer()
 
 
 @dp.message(UserSt.promo)
 async def st_promo(m: Message, state: FSMContext):
+    uid = m.from_user.id
+    get_user(uid, m.from_user)
+    code = (m.text or "").strip()
+    if not PROMO_RE.match(code):
+        return await m.answer("❌ Латиница, цифры и - / _ (3..32 символа). Попробуй ещё раз.",
+                              reply_markup=Kb(inline_keyboard=[[BACK_MENU]]))
+    res = redeem(uid, code)
+    if not res.startswith("✅"):
+        return await m.answer(res, reply_markup=Kb(inline_keyboard=[[BACK_MENU]]))
     await state.clear()
-    get_user(m.from_user.id, m.from_user)
-    await m.answer(redeem(m.from_user.id, m.text or ""))
-    await send_menu(m, m.from_user.id)
+    await m.answer(res)
+    await send_menu(m, uid)
+    await send_panel(m, uid)
 
 
 @dp.callback_query(F.data.startswith("g:"))
@@ -1135,7 +1207,7 @@ async def cb_request(c: CallbackQuery):
         except Exception:
             pass
     else:
-        grant(uid, DAYS_BY_ACTION.get(action, 30))
+        grant(uid, DAYS_BY_ACTION.get(action, 30), "заявка")
         await c.message.edit_text(
             c.message.html_text + f"\n\n✅ Принят ({fmt_expiry(uid)})"
         )
@@ -1909,6 +1981,15 @@ async def pipeline_loop():
                 if addr:
                     rows.append([sbtn("👛 Кошелёк", url=f"https://tonviewer.com/{addr}")])
                 markup = with_menu(Kb(inline_keyboard=rows) if rows else None)
+
+                def mk_for(uid_, user=user, nft=nft, rows=rows, markup=markup):
+                    tpl = db["users"].get(str(uid_), {}).get("template")
+                    if not (tpl and user and rows):
+                        return markup
+                    txt = tpl.replace("{nft}", nft or "").replace("{user}", user)
+                    r2 = [list(r) for r in rows]
+                    r2[0] = [sbtn("✉️ Написать", url=f"https://t.me/{user}?text={quote(txt)}", style="success")]
+                    return with_menu(Kb(inline_keyboard=r2))
                 user_text = text.rsplit("\nИсточник", 1)[0]
                 targets = list(ADMIN_IDS)
                 if ONLY_PARSER and not src.startswith("telegram"):
@@ -1926,8 +2007,13 @@ async def pipeline_loop():
                         continue
                     try:
                         track(uid, await send_lot(
-                            uid, text if uid in ADMIN_IDS else user_text, markup, slug))
+                            uid, text if uid in ADMIN_IDS else user_text, mk_for(uid), slug))
                         seen_list.extend(ids)
+                        _uu = get_user(uid)
+                        _uu["lots_n"] = _uu.get("lots_n", 0) + 1
+                        _lg = _uu.setdefault("lots_log", [])
+                        _lg.append([user or "", nft or "", int(time.time())])
+                        del _lg[:-30]
                         save_db()
                     except Exception as e:
                         logging.warning("send failed %s: %s", uid, e)
@@ -3700,7 +3786,7 @@ async def cb_give(c: CallbackQuery):
         return await c.answer("Нет доступа", show_alert=True)
     _, uid_s, days_s = c.data.split(":")
     uid, days = int(uid_s), int(days_s)
-    grant(uid, days)
+    grant(uid, days, "выдан админом")
     await c.message.edit_text(
         f"✅ <code>{uid}</code> принят {DUR_NAMES.get(days, '')}.\nДоступ: {fmt_expiry(uid)}",
         reply_markup=Kb(inline_keyboard=[
@@ -3714,8 +3800,113 @@ async def cb_give(c: CallbackQuery):
     await c.answer()
 
 
-# ---------------- запуск ----------------
 
+# ---------------- экраны меню (как в образце) ----------------
+async def _bot_username() -> str:
+    if not _me["username"]:
+        _me["username"] = (await bot.get_me()).username or ""
+    return _me["username"]
+
+
+@dp.callback_query(F.data == "ref")
+async def cb_ref(c: CallbackQuery):
+    uid = c.from_user.id
+    link = f"https://t.me/{await _bot_username()}?start=ref_{uid}"
+    n = get_user(uid).get("invited", 0)
+    bonus = f"\nЗа каждого друга: <b>+{REF_BONUS_DAYS} дн.</b> доступа." if REF_BONUS_DAYS else ""
+    await show(c, "👥 <b>Пригласить друга</b>\n\n"
+                  f"<blockquote>Твоя ссылка:\n{link}</blockquote>\n\n"
+                  f"Приглашено: <b>{n}</b>{bonus}", Kb(inline_keyboard=[
+        [sbtn("📤 Поделиться", url="https://t.me/share/url?url=" + quote(link)
+              + "&text=" + quote("Трекер NFT-подарков"), style="success")],
+        [BACK_MENU],
+    ]))
+    await c.answer()
+
+
+@dp.callback_query(F.data == "svc")
+async def cb_svc(c: CallbackQuery):
+    await show(c, "✨ <b>Услуги</b>\n\n<blockquote>Реклама, индивидуальные заказы и вопросы по оплате — "
+                  "пиши владельцу.</blockquote>", Kb(inline_keyboard=[
+        [sbtn("💬 Написать владельцу", url=f"https://t.me/{OWNER_USERNAME}", style="primary")],
+        [BACK_MENU],
+    ]))
+    await c.answer()
+
+
+@dp.callback_query(F.data == "lots")
+async def cb_lots(c: CallbackQuery):
+    u = get_user(c.from_user.id)
+    log = u.get("lots_log", [])
+    lines = []
+    for i, (user, nft, _ts) in enumerate(reversed(log[-10:]), 1):
+        who = f"@{html.escape(user)}" if user else "—"
+        lines.append(f"{i}. {who} — {html.escape(nft or '—')}")
+    await show(c, "❓ <b>Мои Лоты</b>\n\n"
+                  f"<blockquote>📈 Забрано лотов: {u.get('lots_n', 0)}</blockquote>\n\n"
+                  + ("\n".join(lines) if lines else "Пока пусто — лоты появятся, когда трекер что-то пришлёт."),
+               Kb(inline_keyboard=[[sbtn("🔎 Искать лоты", "search", style="success")], [BACK_MENU]]))
+    await c.answer()
+
+
+def settings_text(uid: int) -> str:
+    tpl = get_user(uid).get("template")
+    tail = (f"Шаблон продавцу:\n<code>{html.escape(tpl)}</code>" if tpl
+            else "Шаблон продавцу пока не задан.")
+    return ("⚙️ <b>Настройки</b>\n\n<blockquote>Настрой VIP-фильтр и шаблон сообщения продавцу.\n"
+            f"{tail}</blockquote>")
+
+
+def kb_settings() -> Kb:
+    return Kb(inline_keyboard=[
+        [sbtn("👑 VIP-фильтр — ранний доступ", "flt", style="primary")],
+        [sbtn("📝 Шаблон продавцу", "tpl", style="primary")],
+        [BACK_MENU],
+    ])
+
+
+@dp.callback_query(F.data == "set")
+async def cb_set(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show(c, settings_text(c.from_user.id), kb_settings())
+    await c.answer()
+
+
+@dp.callback_query(F.data == "tpl")
+async def cb_tpl(c: CallbackQuery, state: FSMContext):
+    await state.set_state(UserSt.template)
+    await show(c, "📝 <b>Шаблон продавцу</b>\n\n<blockquote>Отправь текст сообщения, которое будет подставляться, "
+                  "когда ты жмёшь «✉️ Написать» под лотом.\n"
+                  "Можно использовать <code>{nft}</code> (подарок) и <code>{user}</code> (ник продавца).\n"
+                  "Пример: <code>Привет! Продаёшь {nft}? Беру сразу.</code></blockquote>",
+               Kb(inline_keyboard=[
+                   [sbtn("🗑 Удалить шаблон", "tpl:del", style="danger")],
+                   [sbtn("⬅️ Настройки", "set", style="primary")],
+               ]))
+    await c.answer()
+
+
+@dp.callback_query(F.data == "tpl:del")
+async def cb_tpl_del(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    get_user(c.from_user.id).pop("template", None)
+    save_db()
+    await show(c, settings_text(c.from_user.id), kb_settings())
+    await c.answer("Шаблон удалён")
+
+
+@dp.message(UserSt.template)
+async def st_template(m: Message, state: FSMContext):
+    t = (m.text or "").strip()
+    if not t or len(t) > 500:
+        return await m.answer("Нужен текст до 500 символов.")
+    await state.clear()
+    get_user(m.from_user.id)["template"] = t
+    save_db()
+    await m.answer("✅ Шаблон сохранён.\n\n" + settings_text(m.from_user.id), reply_markup=kb_settings())
+
+
+# ---------------- запуск ----------------
 
 async def start_health_server():
     """Мини-HTTP для Render Web Service. На Background Worker (нет PORT) ничего не делает."""
@@ -3759,6 +3950,7 @@ async def main():
     init_sellers_db()
     authorized = await ensure_login()
     me = await bot.get_me()
+    _me["username"] = me.username or ""
     print(f"✅ Бот @{me.username} запущен.")
     tasks = [asyncio.create_task(neon_sync_loop())]
     if authorized:
