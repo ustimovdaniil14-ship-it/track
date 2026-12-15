@@ -1,4 +1,4 @@
 aiogram>=3.7
-telethon
+telethon>=1.40
 aiohttp
 psycopg2-binary
