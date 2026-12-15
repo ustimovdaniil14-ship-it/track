@@ -102,7 +102,7 @@ USERNAMES_COLLECTION = "EQCA14o1-VWhS2efqoh_9M1b_A9DtKTuoqfmkn83AbJzwnPi"
 SELLERS_INTERVAL = 20    # как часто трекер читает новые строки таблицы
 # Боты/чаты, сообщения из которых читает твой аккаунт (юзернеймы без @).
 # Можно добавлять из бота: /addsource @имя
-SOURCE_BOTS: list = ["GiftParserAgent"]
+SOURCE_BOTS: list = ["MonzaGiftsParser_Bot"]
 # True — трекер работает ТОЛЬКО по данным парсера (сканер маркета Telegram выключен).
 ONLY_PARSER = True
 
@@ -1910,7 +1910,15 @@ def init_sellers_db():
         bd_cache.update(c.execute("SELECT slug,name FROM backdrops").fetchall())
 
 
-def add_seller(source, username, address, nft, price, notified=0) -> bool:
+def msg_ts(msg) -> int:
+    """Время сообщения парсера (для фильтра по дате)."""
+    try:
+        return int(msg.date.timestamp())
+    except Exception:
+        return int(time.time())
+
+
+def add_seller(source, username, address, nft, price, notified=0, ts=None) -> bool:
     username, address = (username or "").lstrip("@"), address or ""
     if not username and not address:
         return False
@@ -1918,7 +1926,7 @@ def add_seller(source, username, address, nft, price, notified=0) -> bool:
         cur = c.execute(
             "INSERT OR IGNORE INTO sellers(source_url,username,address,nft,price,seen_at,notified)"
             " VALUES(?,?,?,?,?,?,?)",
-            (source, username, address, nft or "", str(price or ""), int(time.time()), notified),
+            (source, username, address, nft or "", str(price or ""), int(ts or time.time()), notified),
         )
         return cur.rowcount > 0
 
@@ -2084,6 +2092,9 @@ def _extract_rows(text: str, urls: list, source: str) -> list[dict]:
     m = PRICE_RE.search(text)
     if m:
         price = f"{m.group(1).strip()} {m.group(2)}"
+    rm = re.search(r"(?:рейтинг|rating|rank|⭐|★)\s*[:=]?\s*(\d)\b", text, re.I)
+    if nft and rm and rating_of(nft) is None:
+        nft += f" ⭐{rm.group(1)}"
 
     rows = []
     if users:
@@ -2100,7 +2111,7 @@ def _extract_rows(text: str, urls: list, source: str) -> list[dict]:
 
 
 LIST_RE = re.compile(
-    r"^\s*\d+\.\s*(?:\[\w+\]\s*)?@([A-Za-z][A-Za-z0-9_]{4,31})\s*[-–—]\s*(.+?)\s*#(\d{1,8})\s*(\S*)\s*$",
+    r"^\s*\d+\.\s*(?:\[\w+\]\s*)?@([A-Za-z][A-Za-z0-9_]{4,31})\s*[-–—]\s*(.+?)\s*#(\d{1,8})[ \t]*(.*?)\s*$",
     re.M,
 )
 
@@ -2170,7 +2181,7 @@ async def backfill_source(name: str, full: bool = False):
         for row in parse_message(msg, key):
             if await asyncio.to_thread(
                 add_seller, f"bot:@{key}", row["username"], row["address"],
-                row["nft"], row["price"], 1,
+                row["nft"], row["price"], 1, msg_ts(msg),
             ):
                 found += 1
         if scanned % 100 == 0:
@@ -2230,7 +2241,7 @@ async def on_source_message(event):
         for row in parse_message(event.message, uname):
             await asyncio.to_thread(
                 add_seller, f"bot:@{uname}", row["username"], row["address"],
-                row["nft"], row["price"],
+                row["nft"], row["price"], 0, msg_ts(event.message),
             )
     except Exception:
         logging.exception("source message handler failed")
@@ -2304,7 +2315,7 @@ async def cmd_pull(m: Message):
                     for row in parse_message(msg, name.lower()):
                         if await asyncio.to_thread(
                             add_seller, f"bot:@{name.lower()}", row["username"],
-                            row["address"], row["nft"], row["price"], 1,
+                            row["address"], row["nft"], row["price"], 1, msg_ts(msg),
                         ):
                             found += 1
             sample = sample or smp
@@ -2334,7 +2345,7 @@ def price_to_eq(price: str):
     return int(val * STARS_PER_TON) if m.group(2).upper() == "TON" else int(val)
 
 
-def search_rows(limit=-1):   # -1 = вся таблица
+def search_rows(limit=-1, since=0):   # -1 = вся таблица; since — не старше этого времени (unix)
     srcs = [f"bot:@{x}" for x in all_sources()]
     if not srcs:
         return []
@@ -2342,8 +2353,8 @@ def search_rows(limit=-1):   # -1 = вся таблица
     with _conn() as c:
         return c.execute(
             "SELECT username,address,nft,price,source_url FROM sellers"
-            f" WHERE LOWER(source_url) IN ({marks}) ORDER BY id DESC LIMIT ?",
-            (*srcs, limit),
+            f" WHERE LOWER(source_url) IN ({marks}) AND seen_at>=? ORDER BY id DESC LIMIT ?",
+            (*srcs, int(since or 0), limit),
         ).fetchall()
 
 
@@ -2387,7 +2398,7 @@ async def fresh_from_parser() -> dict:
 
 async def match_sellers(uid: int, f: dict, seen_set: set, budget: dict) -> list:
     """До 15 ещё не показанных продавцов из таблицы парсера, прошедших фильтры."""
-    rows = await asyncio.to_thread(search_rows)
+    rows = await asyncio.to_thread(search_rows, -1, since_of(f))
     links = seller_links(rows)
     shown, batch = [], set()
     for user, addr, nft, price, src in rows:
@@ -2464,7 +2475,7 @@ async def _search_parser(target: Message, uid: int):
         kb_rows.append([sbtn("🎛 Фильтры по людям", "flt", style="primary")])
         kb_rows.append([MENU_BTN])
         return await status.edit_text(txt, reply_markup=Kb(inline_keyboard=kb_rows))
-    rows = await asyncio.to_thread(search_rows)
+    rows = await asyncio.to_thread(search_rows, -1, since_of(f))
     links = seller_links(rows)
     lines, first_slug = [], None
     for ids, user, addr, nft, src in shown:
@@ -2511,7 +2522,8 @@ GIFTS_PER_PERSON = 4     # больше не влезает в одно сооб
 async def person_gifts(rows, links: dict, ids: set, main_nft: str, f: dict, budget) -> list:
     """Подарки одного продавца из таблицы парсера (с учётом фильтров по метке и фону)."""
     only_gift = dict(FILTER_DEFAULTS, marks=f["marks"], black_only=f.get("black_only", False),
-                     gifts=f.get("gifts", []))
+                     gifts=f.get("gifts", []), upgraded=f.get("upgraded", False),
+                     rating_max=f.get("rating_max", 0))
     found = {slug_from_nft(main_nft) or main_nft: main_nft} if main_nft else {}
     for user, addr, nft, price, src in rows:
         key = slug_from_nft(nft) or nft
@@ -2543,8 +2555,11 @@ def person_line(num: int, user: str, addr: str, gifts: list) -> str:
 
 # ---------------- фильтры по людям и общие конфиги ----------------
 FILTER_DEFAULTS = {"premium": "any", "need_username": False, "nft_min": 0, "nft_max": 0, "marks": [],
-                   "black_only": False, "gifts": []}
+                   "black_only": False, "gifts": [],
+                   "upgraded": False, "days": 0, "rating_max": 0}
 BD_LOOKUPS_PER_SEARCH = 60         # максимум новых проверок фона NFT за один поиск
+DAYS_STEPS = [0, 1, 3, 7, 30]        # фильтр по дате: 0 = за всё время
+RATING_STEPS = [0, 1, 2, 3, 5]       # фильтр по рейтингу: 0 = любой, N = от 1 до N
 NFT_MIN_STEPS = [0, 2, 3, 5, 10]
 NFT_MAX_STEPS = [0, 1, 3, 5, 10, 20]
 PREM_TTL = 12 * 3600               # сколько часов помним, есть ли у человека Premium
@@ -2634,10 +2649,37 @@ def _unchecked(budget, nft) -> None:
         budget.setdefault("skipped", set()).add(nft)
 
 
+def norm_gift(name) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
 def gift_name_of(nft) -> str:
-    """«Snoop Dogg #217621 🟩» -> «snoop dogg»."""
-    mm = re.match(r"\s*(.*?)\s*#\d+", nft or "")
-    return mm.group(1).strip().lower() if mm else ""
+    """«Snoop Dogg #217621 🟩» или «SnoopDogg-217621» -> «snoopdogg» (без пробелов и регистра)."""
+    nft = (nft or "").strip()
+    mm = re.match(r"\s*(.*?)\s*#\d+", nft)
+    if mm:
+        return norm_gift(mm.group(1))
+    mm = re.fullmatch(r"([A-Za-z0-9_]+)-\d+", nft)
+    return norm_gift(mm.group(1)) if mm else ""
+
+
+def is_upgraded(nft) -> bool:
+    """Улучшенный подарок — уникальный NFT с номером: «Name #123» или ссылка-слаг «Name-123»."""
+    nft = (nft or "").strip()
+    return bool(re.search(r"#\d+", nft) or re.fullmatch(r"[A-Za-z0-9_]+-\d+", nft))
+
+
+def rating_of(nft):
+    """Числовой рейтинг после номера лота («… #123 ⭐2», «… #123 2️⃣», «… #123 2») или None."""
+    mm = re.search(r"#\d+(.*)$", nft or "")
+    if not mm:
+        return None
+    r = re.search(r"(?:^|[\s(⭐★:=])([1-9])(?:\ufe0f?\u20e3)?(?=$|[\s)/⭐★])", mm.group(1))
+    return int(r.group(1)) if r else None
+
+
+def since_of(f: dict) -> int:
+    return int(time.time() - f["days"] * 86400) if f.get("days") else 0
 
 
 async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
@@ -2647,8 +2689,14 @@ async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
         return True, user
     if f["marks"] and row_mark(nft) not in f["marks"]:
         return False, user
-    if f.get("gifts") and gift_name_of(nft) not in {g.lower() for g in f["gifts"]}:
+    if f.get("upgraded") and not is_upgraded(nft):
         return False, user
+    if f.get("gifts") and gift_name_of(nft) not in {norm_gift(g) for g in f["gifts"]}:
+        return False, user
+    if f.get("rating_max"):
+        r = rating_of(nft)
+        if r is None or r > f["rating_max"]:
+            return False, user
     if f.get("black_only"):
         slug = slug_from_nft(nft)
         if not slug:
@@ -2701,6 +2749,14 @@ async def seller_check(f: dict, user, addr, nft, budget=None) -> tuple:
 PREM_LABEL = {"any": "любой", "yes": "только с Premium", "no": "только без Premium"}
 
 
+def DAYS_LABEL(d: int) -> str:
+    return "за всё время" if not d else ("за последние сутки" if d == 1 else f"за последние {d} дн.")
+
+
+def RATING_LABEL(n: int) -> str:
+    return "любой" if not n else ("только 1" if n == 1 else f"от 1 до {n}")
+
+
 def gifts_label(f: dict, limit: int = 0) -> str:
     g = f.get("gifts") or []
     if not g:
@@ -2720,7 +2776,10 @@ def filters_text(uid: int) -> str:
         f"🔗 Только с @юзернеймом: {'да' if f['need_username'] else 'нет'}\n"
         f"📦 Сколько NFT у продавца: от {nmin} до {nmax}\n"
         f"🖤 Только чёрные фоны: {'да' if f.get('black_only') else 'нет'}\n"
+        f"⬆️ Только улучшенные подарки: {'да' if f.get('upgraded') else 'нет'}\n"
         f"🎁 Подарки: {gifts_label(f, 5)}\n"
+        f"📅 За период: {DAYS_LABEL(f['days'])}\n"
+        f"⭐ Рейтинг: {RATING_LABEL(f['rating_max'])}\n"
         f"🏷 Рейтинг (метка парсера): {' '.join(f['marks']) or 'любая'}\n"
         "\n"
         "Фильтры работают и в «Искать лоты», и в автоуведомлениях."
@@ -2733,7 +2792,11 @@ def kb_filters(uid: int) -> Kb:
         [sbtn(f"🖤 Только чёрные фоны: {'да' if f.get('black_only') else 'нет'}", "flt:black",
               style="success" if f.get("black_only") else "primary")],
         [sbtn(f"👑 Premium: {PREM_LABEL[f['premium']]}", "flt:prem", style="primary")],
+        [sbtn(f"⬆️ Только улучшенные: {'да' if f.get('upgraded') else 'нет'}", "flt:upg",
+              style="success" if f.get("upgraded") else "primary")],
         [sbtn(f"🎁 Подарки: {gifts_label(f)}", "fg:l:1", style="primary")],
+        [Btn(text=f"📅 {DAYS_LABEL(f['days'])}", callback_data="flt:days"),
+         Btn(text=f"⭐ Рейтинг: {RATING_LABEL(f['rating_max'])}", callback_data="flt:rate")],
         [Btn(text=f"🔗 Только с @юзернеймом: {'да' if f['need_username'] else 'нет'}",
              callback_data="flt:user")],
         [Btn(text=f"📦 NFT от: {f['nft_min'] or '—'}", callback_data="flt:nmin"),
@@ -2793,6 +2856,12 @@ async def cb_flt_action(c: CallbackQuery):
         f["need_username"] = not f["need_username"]
     elif act == "black":
         f["black_only"] = not f.get("black_only", False)
+    elif act == "upg":
+        f["upgraded"] = not f.get("upgraded", False)
+    elif act == "days":
+        f["days"] = _next(DAYS_STEPS, f.get("days", 0))
+    elif act == "rate":
+        f["rating_max"] = _next(RATING_STEPS, f.get("rating_max", 0))
     elif act == "nmin":
         f["nft_min"] = _next(NFT_MIN_STEPS, f["nft_min"])
         if f["nft_max"] and f["nft_min"] > f["nft_max"]:
@@ -2893,7 +2962,7 @@ async def st_cfg_code(m: Message, state: FSMContext):
 PCFG_DEFAULTS = {
     "chat": "", "auto": False, "interval": 10, "max_pages": 60,
     "start_cmd": "/start", "menu_path": [],
-    "db_switch": True,   # после каждого прохода по лотам переключать базу в парсере
+    "db_switch": False,  # после каждого прохода по лотам переключать базу в парсере
     "db_path": [],       # путь кнопок до смены базы (пусто = автопоиск кнопки «база»)
     "db_idx": 0,         # счётчик ротации баз (если последняя кнопка пути — «#»)
 }
@@ -3003,7 +3072,8 @@ async def save_page(msg, key: str, notified: int = 1) -> tuple[int, int]:
     new = 0
     for r in rows:
         if await asyncio.to_thread(
-            add_seller, f"bot:@{key}", r["username"], r["address"], r["nft"], r["price"], notified
+            add_seller, f"bot:@{key}", r["username"], r["address"], r["nft"], r["price"], notified,
+            msg_ts(msg),
         ):
             new += 1
     return len(rows), new
@@ -3891,12 +3961,28 @@ async def ensure_login() -> bool:
     return False
 
 
+OLD_SOURCES = {"giftparseragent"}
+
+
+def migrate_source():
+    """Убираем прежний парсер из сохранённых настроек, чтобы остался только новый."""
+    db["sources"] = [x for x in db.get("sources", []) if x.lstrip("@").lower() not in OLD_SOURCES]
+    pc = db.get("pcfg")
+    if pc and str(pc.get("chat", "")).lstrip("@").lower() in OLD_SOURCES:
+        pc.update(chat="", menu_path=[], db_path=[], db_switch=False)
+    for k in list(db.get("source_state", {})):
+        if k.lower() in OLD_SOURCES:
+            db["source_state"].pop(k, None)
+    save_db()
+
+
 async def main():
     print("▶ Запуск… Python", sys.version.split()[0])
     if not BOT_TOKEN or not API_ID or not API_HASH:
         raise SystemExit("Задай BOT_TOKEN, API_ID, API_HASH.")
     await start_health_server()
     load_db()
+    migrate_source()
     init_sellers_db()
     authorized = await ensure_login()
     me = await bot.get_me()
